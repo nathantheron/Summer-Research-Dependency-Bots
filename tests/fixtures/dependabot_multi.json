@@ -1,0 +1,13 @@
+{
+ "source": "https://github.com/ramonaoldf/project-tye/pull/13",
+ "fetched_at": "2026-12-09",
+ "created_at": "2026-12-08T01:51:29Z",
+ "author": "dependabot[bot]",
+ "title": "Bump node-forge and @angular-devkit/build-angular in /MoviesApp",
+ "head_ref": "dependabot/npm_and_yarn/MoviesApp/multi-12e9cbfd01",
+ "files": [
+  "MoviesApp/package-lock.json",
+  "MoviesApp/package.json"
+ ],
+ "body": "Removes [node-forge](https://github.com/digitalbazaar/forge). It's no longer used after updating ancestor dependency @angular-devkit/build-angular. These dependencies need to be updated together.\n\nRemoves `node-forge`\n\nUpdates `@angular-devkit/build-angular` from 0.900.7 to 22.3.0\n\n\nDependabot will resolve any conflicts with this PR as long as you don't alter it yourself. You can also trigger a rebase manually by commenting `@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits that have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all of the ignore conditions of the specified dependency\n- `@dependabot ignore this major version` will close this PR and stop Dependabot creating any more for this major version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this minor version` will close this PR and stop Dependabot creating any more for this minor version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this dependency` will close this PR and stop Dependabot creating any more for this dependency (unless you reopen the PR or upgrade to it yourself)\nYou can disable automated security fix PRs for this repo from the [Security Alerts page](https://github.com/ramonaoldf/project-tye/network/alerts).\n\n</details>"
+}

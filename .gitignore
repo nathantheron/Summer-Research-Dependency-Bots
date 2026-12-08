@@ -1,0 +1,10 @@
+# Collected data and API cache (large, and re-creatable)
+data/
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
