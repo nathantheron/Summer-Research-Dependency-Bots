@@ -67,7 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--discover-days", type=int, default=30,
                    help="find candidate repos from bot PRs opened in the last N days before --until (default 30)")
     c.add_argument("--repo", action="append", default=[], help="analyse this owner/name instead of discovering (repeatable)")
-    c.add_argument("--repos-file", type=Path, help="file with one owner/name per line, analysed instead of discovering")
+    c.add_argument("--repos-file", type=Path, help="repos to analyse instead of discovering: a text file with one owner/name per line, "
+                        "or a .csv with a 'name' (or 'repo') column, such as final_repos.csv")
     c.add_argument("--min-stars", type=int, default=10, help="skip discovered repos with fewer stars (default 10)")
     c.add_argument("--include-forks", action="store_true", help="keep forked repos (skipped by default)")
     c.add_argument("--include-archived", action="store_true", help="keep archived repos (skipped by default)")
@@ -104,14 +105,28 @@ class CsvOut:
         self.handle.close()
 
 
+def _repos_from_csv(path: Path) -> list[str]:
+    """owner/name values from the `name` (or `repo`) column, e.g. final_repos.csv."""
+    with path.open(newline="", encoding="utf-8-sig") as handle:   # -sig: CSVs saved by Excel
+        reader = csv.DictReader(handle)
+        column = next((c for c in ("name", "repo") if c in (reader.fieldnames or [])), None)
+        if column is None:
+            raise SystemExit(f"{path}: needs a 'name' or 'repo' column with owner/name values; "
+                             f"found columns: {', '.join(reader.fieldnames or []) or 'none'}")
+        return [row[column].strip() for row in reader if (row[column] or "").strip()]
+
+
 def _explicit_repos(args: argparse.Namespace) -> list[str]:
     repos = list(args.repo)
     if args.repos_file:
-        for line in args.repos_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                repos.append(line)
-    return repos
+        if args.repos_file.suffix.lower() == ".csv":
+            repos += _repos_from_csv(args.repos_file)
+        else:
+            for line in args.repos_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    repos.append(line)
+    return list(dict.fromkeys(repos))   # drop duplicates, keep order
 
 
 def run_collect(args: argparse.Namespace) -> int:

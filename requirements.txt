@@ -1,1 +1,7 @@
 requests>=2.31
+
+# analysis/ (time_to_close.py and the notebook)
+pandas
+matplotlib
+scipy
+ipykernel

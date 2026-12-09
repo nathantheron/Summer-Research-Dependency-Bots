@@ -48,6 +48,17 @@ Check specific repos instead of discovering them (useful for a pilot):
 python -m botsec collect --bot either --repo expressjs/express --repo vitejs/vite
 ```
 
+Or give a file of repos: a text file with one `owner/name` per line, or a CSV with a `name`
+(or `repo`) column, such as `final_repos.csv` from the data-collection pipeline:
+
+```bash
+python -m botsec collect --bot either --since 2025-01-01 --until 2026-11-30 \
+    --repos-file ../summer-research-data-collection/data/final_repos.csv
+```
+
+botsec counts PRs *opened* between `--since` and `--until`, in any state; filter `prs.csv` on
+`pr_merged_at` if you only want merged PRs.
+
 Run `python -m botsec collect --help` for all options: date range (`--since`, `--until`),
 star threshold (`--min-stars`, default 10), forks and archived repos (skipped by default),
 `--include-actions` (GitHub Actions updates are not counted by default, because they are
