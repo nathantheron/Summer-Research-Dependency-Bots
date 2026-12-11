@@ -1,0 +1,99 @@
+"""SQLite state: every stage is resumable and records what it could not resolve."""
+import sqlite3
+from datetime import datetime, timezone
+
+from . import config as C
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS candidates(
+  repo_id INTEGER, repo_name TEXT, actor TEXT, n_events INTEGER,
+  PRIMARY KEY(repo_id, repo_name, actor));
+-- status: pending | needs_id (name reused) | not_found | done | gone | unresolved
+CREATE TABLE IF NOT EXISTS repos(
+  repo_id INTEGER PRIMARY KEY, lookup_name TEXT, status TEXT DEFAULT 'pending',
+  by_id INTEGER DEFAULT 0, node_id TEXT, name TEXT, is_fork INT, is_archived INT,
+  stars INT, primary_language TEXT, languages TEXT, total_bytes INT,
+  description TEXT, ecosystem TEXT, language_share REAL, verdict TEXT,
+  collected_at TEXT, created_at TEXT, last_commit_at TEXT);
+-- status: pending | ok | no_data | gone
+CREATE TABLE IF NOT EXISTS commits(
+  repo_id INTEGER PRIMARY KEY, status TEXT, median REAL, weeks TEXT, collected_at TEXT,
+  total_commits INT);
+CREATE TABLE IF NOT EXISTS scans(
+  repo_id INTEGER PRIMARY KEY, status TEXT, collected_at TEXT);
+-- Bot PRs opened in the window, in any state (state: OPEN | CLOSED | MERGED).
+CREATE TABLE IF NOT EXISTS bot_prs(
+  repo_id INT, pr_number INT, node_id TEXT, bot TEXT, state TEXT, created_at TEXT,
+  merged_at TEXT, closed_at TEXT, url TEXT, head_ref TEXT, base_ref TEXT, title TEXT,
+  body TEXT, labels TEXT, segment TEXT, ecosystem TEXT, files TEXT, files_ok INT,
+  collected_at TEXT, PRIMARY KEY(repo_id, pr_number));
+-- GitHub Advisory Database answers, key = ecosystem|package|version; value = JSON list.
+CREATE TABLE IF NOT EXISTS advisories(key TEXT PRIMARY KEY, value TEXT, fetched_at TEXT);
+-- Security step: one row per bot PR of a final repo, and one per (PR, advisory) pair.
+CREATE TABLE IF NOT EXISTS pr_security(
+  repo_id INT, pr_number INT, n_updates INT, advisory_ecosystems TEXT,
+  unmapped_ecosystem TEXT, bot_security_marker INT, cve_ids_in_body TEXT,
+  ghsa_ids_in_body TEXT, body_truncated INT, n_pairs INT, n_counted_pairs INT,
+  is_security_pr INT, PRIMARY KEY(repo_id, pr_number));
+CREATE TABLE IF NOT EXISTS security_pairs(
+  repo_id INT, pr_number INT, ecosystem TEXT, package TEXT, old_version TEXT,
+  new_version TEXT, ecosystem_source TEXT, ghsa_id TEXT, cve_id TEXT, severity TEXT,
+  advisory_summary TEXT, advisory_published_at TEXT, advisory_github_reviewed_at TEXT,
+  advisory_nvd_published_at TEXT, advisory_withdrawn_at TEXT, first_patched_versions TEXT,
+  published_before_pr INT, counted INT, advisory_id_in_body INT);
+"""
+
+
+def migrate(db):
+    """Stage 4 used to keep only merged PRs (windowed by mergedAt) and no PR text. A database
+    from then keeps those rows as bot_prs_merged_only / scans_merged_only and Stage 4 runs
+    again; stages 1-3 are unaffected."""
+    cols = [r[1] for r in db.execute("PRAGMA table_info(bot_prs)")]
+    if cols and "body" not in cols:
+        with db:
+            db.execute("ALTER TABLE bot_prs RENAME TO bot_prs_merged_only")
+            db.execute("ALTER TABLE scans RENAME TO scans_merged_only")
+            db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)",
+                       ("migrated:any_state_prs", now()))
+        print("Stage 4 results from the merged-only definition were kept as "
+              "bot_prs_merged_only / scans_merged_only; run stage4 (or quick) again.")
+
+
+ADDED_COLUMNS = (("repos", "created_at", "TEXT"), ("repos", "last_commit_at", "TEXT"),
+                 ("commits", "total_commits", "INT"))
+
+
+def add_columns(db):
+    """Columns added after the first runs (criteria: created, last commit, total commits)."""
+    for table, col, typ in ADDED_COLUMNS:
+        if col not in [r[1] for r in db.execute("PRAGMA table_info(%s)" % table)]:
+            db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, typ))
+    db.commit()
+
+
+def connect(path=None):
+    path = path or C.DATA / "state.db"
+    if path != ":memory:":
+        C.DATA.mkdir(exist_ok=True)
+    db = sqlite3.connect(str(path))
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+    migrate(db)
+    db.executescript(SCHEMA)
+    add_columns(db)
+    return db
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def set_meta(db, key, value):
+    with db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(value)))
+
+
+def get_meta(db, key):
+    r = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return r[0] if r else None

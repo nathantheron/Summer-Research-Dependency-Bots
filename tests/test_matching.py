@@ -6,8 +6,8 @@ tar-fs >= 3.0.0, < 3.1.1 and was published 2025-09-24.
 
 import unittest
 
-from botsec.matching import MatchOptions, match_update
-from botsec.parsing import Update
+from pipeline.matching import MatchOptions, match_update
+from pipeline.parsing import Update
 
 TAR_FS = {
     "ghsa_id": "GHSA-vj76-c3g6-qr5v",

@@ -1,0 +1,112 @@
+"""Pure functions implementing the criteria (no I/O)."""
+from __future__ import annotations
+
+import re
+import statistics
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+
+from . import config as C
+
+
+def file_ecosystem(path):
+    base = path.rsplit("/", 1)[-1]
+    if base in C.JS_FILES:
+        return "js"
+    if base in C.PY_FILES or any(fnmatchcase(base, g) for g in C.PY_GLOBS):
+        return "python"
+    return None
+
+
+def classify_pr(paths):
+    """js / python / mixed (dependency files of both) / other."""
+    found = {file_ecosystem(p) for p in paths} - {None}
+    if len(found) == 2:
+        return "mixed"
+    return found.pop() if found else "other"
+
+
+def bot_of(author):
+    """GraphQL gives apps __typename=Bot and a login without the [bot] suffix.
+    Requiring Bot keeps out human accounts that share the name."""
+    if not author or author.get("__typename") != "Bot":
+        return None
+    login = author["login"]
+    login = login[:-5] if login.endswith("[bot]") else login
+    return login if login in C.BOTS else None
+
+
+def in_window(ts):
+    return bool(ts) and C.START <= ts < C.END_EXCLUSIVE
+
+
+def dependabot_segment(head_ref):
+    if head_ref.startswith("dependabot/"):
+        parts = head_ref.split("/")
+        return parts[1] if len(parts) > 2 else "(unparsed)"
+    if re.match(r"dependabot[-_]", head_ref):
+        return "(custom-separator)"   # pull-request-branch-name.separator
+    return "(unparsed)"
+
+
+def language_share(primary, sizes, total):
+    """(ecosystem, share of codebase bytes). sizes: {language: bytes}."""
+    eco = C.PRIMARY_LANGUAGES.get(primary)
+    if eco is None or not total:
+        return None, 0.0
+    num = sum(b for lang, b in sizes.items() if C.PRIMARY_LANGUAGES.get(lang) == eco)
+    return eco, num / total
+
+
+def utc(ts):
+    """GitHub timestamp -> 'YYYY-MM-DDTHH:MM:SSZ' in UTC (commit dates keep the author's
+    offset), so the strings compare correctly. None stays None."""
+    if not ts:
+        return ts
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def check_repo(is_fork, is_archived, stars, eco, share, created_at=None, last_commit_at=None):
+    """First failed criterion among 1-3, the dates and language focus, or 'pass'.
+    created_at / last_commit_at: UTC strings; None = not looked up yet (not checked;
+    stage2.recheck looks such repos up again); '' = GitHub has none (empty repo), which fails."""
+    if is_fork:
+        return "fork"
+    if is_archived:
+        return "archived"
+    if stars < C.MIN_STARS:
+        return "stars"
+    if created_at is not None and not created_at < C.CREATED_BEFORE:
+        return "created"
+    if last_commit_at is not None and not last_commit_at >= C.LAST_COMMIT_AFTER:
+        return "last_commit"
+    if eco is None:
+        return "primary_language"
+    if share < C.MIN_LANGUAGE_SHARE:
+        return "language_share"
+    return "pass"
+
+
+def median_commits(weeks):
+    return statistics.median(weeks)
+
+
+def criterion5(prs):
+    """prs: iterable of (bot, ecosystem). Returns label and per-bot counts."""
+    counts = {b: {"js": 0, "python": 0, "mixed": 0} for b in C.BOTS}
+    for bot, eco in prs:
+        if eco in counts[bot]:
+            counts[bot][eco] += 1
+    ok = [b for b in C.BOTS if sum(counts[b].values()) >= C.MIN_BOT_PRS]
+    label = None if not ok else "both" if len(ok) == 2 else ok[0] + "_only"
+    return label, counts
+
+
+def wilson(k, n, z=1.96):
+    if not n:
+        return None, None
+    p, d = k / n, 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / d
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return max(0.0, mid - half), min(1.0, mid + half)

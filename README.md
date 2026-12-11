@@ -1,84 +1,120 @@
 # Summer-Research-Dependency-Bots
 
-Research code for studying how Dependabot and Renovate handle security vulnerabilities.
+Research code for studying how Dependabot and Renovate handle security vulnerabilities in
+JS/TS and Python projects.
 
-## `botsec`: find repos with CVE-fixing bot PRs
+## Workflow
 
-`botsec collect` finds GitHub repositories that use Dependabot, Renovate, or either, lists
-their bot PRs, and counts the **security PRs**: PRs that update a package from a version
-affected by a GitHub-reviewed advisory (GHAD) to a version that is not.
+One pipeline (`pipeline/`), then the analysis (`analysis/`):
 
-It keeps checking repositories until it has accepted the number you asked for, where
-"accepted" means the repo has at least `--min-security` security PRs.
-
-### Setup
+| Step | Command | What it does | Tools |
+|---|---|---|---|
+| Stage 1 | `stage1` | Every repo with a PR by `dependabot[bot]` / `renovate[bot]`, Jan 2025 – Nov 2026 | GH Archive on BigQuery |
+| Stage 2 | `stage2` | Not a fork, not archived, ≥ 10 stars, created before 2024-01-01, last commit on the default branch on/after 2026-06-01, JS/TS or Python ≥ 90% of code | GitHub GraphQL |
+| Stage 3 | `stage3` | Median ≥ 1 commit per week, ≥ 100 commits on the default branch | GitHub REST |
+| Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 10 bot PRs → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
+| Stage 5 | `stage5` | Recall check: how many independently sampled bot repos Stage 1 found | GitHub search |
+| Stage 6 | `stage6` | Random sample of final repos for manual checking | – |
+| Security | `security` | Which bot PRs fix a known vulnerability → `security_pairs.csv` and the security columns of `bot_prs.csv` | GitHub Advisory Database (REST) |
+| Analysis | `analysis/time_to_close.py` | Time to close / merge by severity, per repo and pooled | pandas, SciPy, matplotlib |
 
 ```bash
-pip install -r requirements.txt
+caffeinate -i python -m pipeline quick    # stages 1-6 on a random sample, 30 minutes
+python -m pipeline security
+python analysis/time_to_close.py          # or open analysis/time_to_close.ipynb
+```
+
+**PR definition (used everywhere):** a bot PR counts if it was **opened** between
+2025-01-01 and 2026-11-30 (UTC), in **any state**: open, closed without merging, or merged.
+
+## Setup
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+gcloud auth application-default login         # Stage 1 only
+export GOOGLE_CLOUD_PROJECT=your-project-id   # Stage 1 only
 ```
 
 You need a GitHub token, because the GraphQL API doesn't allow anonymous requests.
 Create a fine-grained token on GitHub (Settings → Developer settings → Personal access
 tokens). Read-only access to public repositories is enough. Copy `.env.example` to `.env`
-and paste the token there. `.env` is git-ignored.
+and paste the token there (`GITHUB_TOKEN=...`; `export GITHUB_TOKEN=...` also works).
+`.env` is git-ignored. Run commands from the repo root.
 
-### Examples
+`requirements.lock` holds the exact package versions used for the December 2026 Stage 1 run.
 
-20 repos that use Dependabot and have at least 3 Dependabot security PRs since 2024:
+## Running
 
-```bash
-python -m botsec collect --bot dependabot --repos 20 --min-security 3
-```
+### Quick run, 30 minutes
+    caffeinate -i python -m pipeline quick     # all stages; --minutes 30 is the default
 
-The same for Renovate, keeping only repos that don't also use Dependabot:
+Looks at a seeded random sample of the Stage 1 candidates and stops at the time limit.
+Running it again continues the same random order, so the sample grows.
 
-```bash
-python -m botsec collect --bot renovate --repos 20 --min-security 3 --exclusive
-```
+### Per-bot samples (N repos per bot)
+    caffeinate -i python -m pipeline quick --per-bot 500 --minutes 60
 
-Repos using either bot (security PRs from both bots are added together):
+Renovate is only ~7% of the Stage 1 candidates, so a uniform sample needs ~3× the lookups to
+reach N Renovate repos. With `--per-bot N`, each bot's candidates are drawn in their own random
+order (the quick-mode shuffle, filtered to that bot) until `dependabot_only` and
+`renovate_only` both have N final repos. Each group is a simple random sample of that bot's
+candidates; repos from earlier quick runs are the start of both orders and stay in. Once used,
+keep passing `--per-bot` (uniform quick runs are refused). `final_repos.csv` gains `in_sample`
+and `sample_position`; the first N in-sample repos of a group by `sample_position` are a random
+N. The security step checks sampled repos first, alternating between the bots.
 
-```bash
-python -m botsec collect --bot either --repos 50 --min-security 5
-```
+`quick --per-bot` exits with status 75 while a group is short, so this loop grows the sample
+and refreshes the security results every hour until both groups are full:
 
-Check specific repos instead of discovering them (useful for a pilot):
+    caffeinate -i sh -c 'while true; do python -m pipeline quick --per-bot 500 --minutes 60; code=$?;
+        python -m pipeline security || exit 1; [ $code -eq 75 ] || break; done'
 
-```bash
-python -m botsec collect --bot either --repo expressjs/express --repo vitejs/vite
-```
+### Snapshots (analyse while the pipeline runs)
+    python -m pipeline snapshot 25x25    # copies the three CSVs to data/snapshots/25x25/
 
-Or give a file of repos: a text file with one `owner/name` per line, or a CSV with a `name`
-(or `repo`) column, such as `final_repos.csv` from the data-collection pipeline:
+Pipeline runs rewrite `data/*.csv`. Set `SNAPSHOT = "25x25"` in the notebook to read the frozen
+copy instead.
 
-```bash
-python -m botsec collect --bot either --since 2025-01-01 --until 2026-11-30 \
-    --repos-file ../summer-research-data-collection/data/final_repos.csv
-```
+### Full census (days)
+    python -m pipeline stage1    # dry run, then asks before querying BigQuery
+    python -m pipeline stage2    # ... stage3, stage4, stage5, stage6
+    python -m pipeline status    # funnel, unresolved items
 
-botsec counts PRs *opened* between `--since` and `--until`, in any state; filter `prs.csv` on
-`pr_merged_at` if you only want merged PRs.
+### Security step
+    python -m pipeline security                     # after quick or stage4
+    python -m pipeline security --require-cve       # only advisories with a CVE ID
+    python -m pipeline security --include-actions   # also count GitHub Actions updates
 
-Run `python -m botsec collect --help` for all options: date range (`--since`, `--until`),
-star threshold (`--min-stars`, default 10), forks and archived repos (skipped by default),
-`--include-actions` (GitHub Actions updates are not counted by default, because they are
-CI dependencies, not code dependencies), and `--require-cve` (only count advisories with a CVE ID).
+Uses the PRs Stage 4 saved, so it downloads no PRs, only advisory answers (cached). Rerun it
+whenever Stage 4 adds repos.
 
-### How it works
+State is kept in `data/state.db`; every stage can be interrupted and rerun. If you change a
+criterion in `config.py`, the next `quick` or `stage2` run re-applies it to repos already looked
+up (`criteria recheck: ...`). Runs,
+parameters and the BigQuery job are logged in its `meta` table. Study parameters are in
+`pipeline/config.py`. GitHub data changes over time, so archive `data/state.db` with the paper.
 
-1. **Discover candidates.** Search for PRs by `app/dependabot` / `app/renovate` opened in
-   the last `--discover-days` days, one day at a time, and collect the repositories they
-   belong to. GitHub search returns at most 1,000 results per query, so this is a
-   convenience sample of active repositories, not a random sample of GitHub.
-2. **List each repo's bot PRs** opened between `--since` and `--until` (title, body,
-   branch, labels, timestamps, changed files).
-3. **Work out what each PR updates** (package, old version, new version, ecosystem):
+## Outputs (`data/`, git-ignored; timestamps UTC)
+
+| File | Contents |
+|---|---|
+| `final_repos.csv` | Selected repos: bot label (`dependabot_only` / `renovate_only` / `both`), language, stars, commits, bot PR counts by ecosystem |
+| `bot_prs.csv` | One row per bot PR of a final repo: state, dates, URL, title, branches, labels, `ecosystem` (js / python / mixed / other; exclude `other`), changed files; after the security step also `is_security_pr`, parsed updates, bot security marker, CVE/GHSA IDs in the body |
+| `security_pairs.csv` | One row per (PR, advisory) pair: package, versions, GHSA/CVE ID, severity, advisory dates, `counted` |
+| `dependabot_segments.csv` | Dependabot branch segment × file-based class |
+| `recall_sample.csv`, `manual_check.csv` | Stage 5 recall sample, Stage 6 manual check |
+| `state.db` | Everything above plus PR bodies and cached advisory answers (`advisories`, with `fetched_at`) |
+| `analysis/` | Tables written by `analysis/time_to_close.py` |
+
+## How the security step works
+
+1. **Work out what each PR updates** (package, old version, new version, ecosystem):
    - Dependabot: the ecosystem comes from the branch (`dependabot/npm_and_yarn/...`) and the
      versions from "Bumps [x] from A to B" / "Updates `x` from A to B" lines.
    - Renovate: the versions come from the "Package | Change" table, and the ecosystem from
      Mend badge or renovatebot.com/diffs links, or from the changed files.
    - Text inside `<details>` blocks (copied release notes) is ignored.
-4. **Advisory matching**, per (PR, advisory) pair. A pair counts when:
+2. **Advisory matching**, per (PR, advisory) pair. A pair counts when:
    1. the old version is affected by a GitHub-reviewed advisory,
    2. the new version is no longer affected by it,
    3. the advisory was published before the PR was opened,
@@ -86,27 +122,35 @@ CI dependencies, not code dependencies), and `--require-cve` (only count advisor
 
    GitHub's own `GET /advisories?affects=package@version` decides whether a version is
    affected, so no version comparison is reimplemented here.
-5. A **security PR** is a PR with at least one counted pair.
+3. A **security PR** is a PR with at least one counted pair.
 
 The bots' own security markers are recorded but **not** used for counting: Renovate's
 `[SECURITY]` title suffix, and the Dependabot footer "You can disable automated security fix
 PRs…". The footer is undocumented, and so far it has only been checked on a small sample.
 
-### Output
+## Changes to the original design
+- PR definition: opened in the window, any state (see above). Stage 4 originally kept merged
+  PRs only, windowed by merge date, without PR text; a state.db from then keeps those rows
+  as `bot_prs_merged_only` / `scans_merged_only` and Stage 4 runs again.
+- Language focus (requested): (JavaScript + TypeScript) or Python must be >= 90% of all
+  language bytes. `language_share` is stored, so 95% can be applied afterwards. Applied in Stage 2.
+- Repo `ecosystem` is js or python, from that codebase language; there is no `both`.
+- `mixed` marks PRs touching both JS and Python dependency files; they count for criterion 5.
+- `quick`: a random sample of candidates, not a census. Names GitHub reports as missing are
+  not retried by id (reused names are); a check of 100 of them reports what this loses.
+- `stage2 --sample N` (off by default) limits the study to N random candidates.
 
-Each run writes to `data/` (git-ignored). Timestamps are UTC.
+## Limitations
 
-| File | Contents |
-|---|---|
-| `data/derived/<run>/repos.csv` | One row per repo checked: accepted or not (and why), PR and security-PR counts per bot, bot config files found, stars |
-| `data/derived/<run>/prs.csv` | One row per bot PR: timestamps, state, parsed updates, security marker, CVE/GHSA IDs mentioned in the body |
-| `data/derived/<run>/security_pairs.csv` | One row per (PR, advisory) pair: package, versions, GHSA/CVE ID, severity, advisory published/reviewed dates, `counted` |
-| `data/derived/<run>/run.json` | Arguments, start/finish time, status, number of API calls |
-| `data/raw/<run>/prs.jsonl` | The PRs exactly as GitHub returned them, with fetch time |
-| `data/cache.sqlite` | API cache shared across runs (each entry has a `fetched_at`), so re-runs are fast |
+Repo selection:
+- Language bytes include CSS, HTML, Vue etc., so the 90% rule removes many web frontends.
+- Weekly commits include commits made by the bots themselves.
+- requirements/base.txt does not match `requirements*.txt` on basename.
+- Only the hosted accounts dependabot[bot] / renovate[bot]; self-hosted Renovate is missed.
+- PRs whose file list GitHub cannot return are `other` with a null files_changed; Stage 4 reports how many.
+- Stage 2 looks up the repo name with the most events, then falls back to repo id.
 
-### Known limitations
-
+Security matching:
 - **Today's advisory database.** Advisories are looked up as they are now, not as they
   were when each PR was opened. Rebuilding the historical database from
   `github/advisory-database`'s Git history is still to do.
@@ -118,14 +162,13 @@ Each run writes to `data/` (git-ignored). Timestamps are UTC.
 - **Opened to fix vs happened to fix.** Advisory matching also counts routine updates that
   happen to move past a fixed version (category B in the methodology). Use the
   `bot_security_marker` column to separate them.
-- **Self-hosted Renovate** runs under other account names and isn't found.
-- Ecosystems without GHAD advisories (Docker, Terraform, …) can't match. They are counted
-  in the `*_prs_unmapped_ecosystem` columns.
+- Ecosystems without GHAD advisories (Docker, Terraform, …) can't match; see
+  `unmapped_ecosystem` in `bot_prs.csv`.
 
-### Tests
+## Tests
 
 ```bash
-python -m unittest discover -s tests -t .
+python -m pytest tests
 ```
 
 The parser tests use real Dependabot and Renovate PRs saved in `tests/fixtures/`.

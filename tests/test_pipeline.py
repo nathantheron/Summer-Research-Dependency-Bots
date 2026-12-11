@@ -1,0 +1,495 @@
+import sqlite3
+import csv, json, types
+import pytest
+from pipeline import config as C, classify as K, db as D
+import time
+from pipeline import quick, stage1, stage2, stage3, stage4, stage5, stage6
+from pipeline.github import Deadline, GitHub, GraphQLError, pmap
+
+
+class R:
+    def __init__(s, code=200, body=None, headers=None):
+        s.status_code, s._b, s.headers = code, body, headers or {}
+        s.text = json.dumps(body)
+    def json(s): return s._b
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "DATA", tmp_path)
+    return D.connect(":memory:")
+
+
+@pytest.mark.parametrize("p,e", [
+    ("package.json", "js"), ("a/b/pnpm-lock.yaml", "js"), ("x/requirements-dev.txt", "python"),
+    ("requirements.txt", "python"), ("requirements/base.txt", None), ("uv.lock", "python"),
+    (".github/workflows/ci.yml", None), ("my-package.json", None), ("pipfile", None)])
+def test_file(p, e): assert K.file_ecosystem(p) == e
+
+
+def test_classify():
+    assert K.classify_pr(["package.json", "README.md"]) == "js"
+    assert K.classify_pr(["package.json", "a/setup.py"]) == "mixed"
+    assert K.classify_pr(["Dockerfile"]) == K.classify_pr([]) == "other"
+
+
+def test_bots():
+    assert K.bot_of({"__typename": "Bot", "login": "renovate"}) == "renovate"
+    assert K.bot_of({"__typename": "User", "login": "renovate"}) is None
+    assert K.bot_of({"__typename": "Bot", "login": "dependabot[bot]"}) == "dependabot"
+    assert K.bot_of(None) is None
+
+
+def test_window_edges():
+    assert K.in_window("2025-01-01T00:00:00Z") and K.in_window("2026-11-30T23:59:59Z")
+    assert not K.in_window("2024-12-31T23:59:59Z") and not K.in_window("2026-12-01T00:00:00Z")
+
+
+def test_share_sums_js_and_ts():
+    assert K.language_share("TypeScript", {"TypeScript": 60, "JavaScript": 35, "CSS": 5}, 100) == ("js", .95)
+    assert K.check_repo(0, 0, 10, "js", .90) == "pass"
+    assert K.check_repo(0, 0, 10, "js", .899) == "language_share"
+    assert K.check_repo(0, 0, 9, "js", 1) == "stars"
+    assert K.language_share("Go", {"Go": 1}, 1)[0] is None
+
+
+def test_criterion5_is_per_bot():
+    assert K.criterion5([("dependabot", "js")] * 9 + [("renovate", "js")] * 9)[0] is None
+    assert K.criterion5([("dependabot", "js")] * 10 + [("renovate", "other")] * 50)[0] == "dependabot_only"
+    assert K.criterion5([("dependabot", "python")] * 10 + [("renovate", "mixed")] * 10)[0] == "both"
+
+
+def test_segments():
+    assert K.dependabot_segment("dependabot/npm_and_yarn/a/b-1") == "npm_and_yarn"
+    assert K.dependabot_segment("dependabot-pip-x-1") == "(custom-separator)"
+
+
+def test_months():
+    m = stage1.expected_months()
+    assert len(m) == 23 and m[0] == "202501" and m[-1] == "202611"
+
+
+class BQ:
+    def __init__(s, months): s.months, s.calls = months, []
+    def list_tables(s, _): return [types.SimpleNamespace(table_id=m) for m in s.months]
+    def get_table(s, _): return types.SimpleNamespace(num_rows=1)
+    def query(s, sql, job_config):
+        s.calls.append(job_config)
+        return types.SimpleNamespace(total_bytes_processed=1000, job_id="j", result=lambda page_size: [
+            {"repo_id": 1, "repo_name": "a/b", "actor": "renovate[bot]", "n_events": 3}])
+
+
+def test_stage1_gates(db):
+    assert "payload" not in stage1.SQL
+    with pytest.raises(SystemExit, match="202611"):
+        stage1.run(db, BQ(stage1.expected_months()[:-1]))
+    for kw in ({"tty": False}, {"tty": True, "ask": lambda _: "no"}):
+        bq = BQ(stage1.expected_months())
+        with pytest.raises(SystemExit): stage1.run(db, bq, **kw)
+        assert len(bq.calls) == 1 and bq.calls[0].dry_run
+    bq = BQ(stage1.expected_months())
+    stage1.run(db, bq, ask=lambda _: "yes", tty=True)
+    assert bq.calls[1].maximum_bytes_billed == 1051 and not bq.calls[1].dry_run
+    assert db.execute("select count(*) from candidates").fetchone()[0] == 1
+
+
+def meta(i, name, **kw):
+    return dict(dict(id="N%d" % i, databaseId=i, nameWithOwner=name, isFork=False, isArchived=False,
+                     stargazerCount=50, description="d", primaryLanguage={"name": "Python"},
+                     createdAt="2020-01-01T00:00:00Z",
+                     defaultBranchRef={"target": {"committedDate": "2026-11-01T12:00:00+02:00"}},
+                     languages={"totalSize": 100, "edges": [{"size": 95, "node": {"name": "Python"}}]}), **kw)
+
+
+def test_stage2_rename_and_reused_name(db):
+    with db:
+        db.executemany("insert into candidates values(?,?,?,?)", [
+            (1, "a/ok", "x", 1), (2, "a/reused", "x", 1), (3, "a/gone", "x", 1)])
+    live = {"a/ok": meta(1, "a/ok"), "a/reused": meta(99, "a/reused"), "z/new": meta(2, "z/new")}
+    class GH:
+        def graphql(s, q, v):
+            n = len(v) // 2
+            names = ["%s/%s" % (v["o%d" % i], v["n%d" % i]) for i in range(n)]
+            if n > 1: raise GraphQLError("timeout")      # exercises splitting
+            return {"r0": live.get(names[0])}, {} if names[0] in live else {"r0": "NOT_FOUND"}
+        def rest(s, path, **k):
+            return R(200, {"id": 2, "full_name": "z/new"}) if path.endswith("/2") else R(404, {})
+    stage2.run(db, GH())
+    got = {r["repo_id"]: (r["status"], r["name"]) for r in db.execute("select * from repos")}
+    assert got == {1: ("done", "a/ok"), 2: ("done", "z/new"), 3: ("gone", None)}
+
+
+def test_stage3_202(db):
+    with db:
+        db.execute("insert into repos(repo_id,name,verdict) values(1,'a/b','pass')")
+    rs = [R(202, {}), R(200, [{"total": 1}] * 26 + [{"total": 0}] * 25 + [{"total": 5}])]
+    link = {"Link": '<https://api.github.com/x?per_page=1&page=2>; rel="next", '
+                    '<https://api.github.com/x?per_page=1&page=345>; rel="last"'}
+    rest = lambda p, **k: R(200, [{}], link) if p.endswith("/commits") else rs.pop(0)
+    stage3.run(db, types.SimpleNamespace(rest=rest, pause=lambda s: None))
+    assert tuple(db.execute("select status, median, total_commits from commits").fetchone()) == ("ok", 1, 345)
+
+
+def test_stage4_to_6(db):
+    with db:
+        db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
+                   "values(1,'N','a/b','pass','done','python',.97,'{}')")
+        db.execute("insert into commits values(1,'ok',1,'[]','',500)")
+    def pr(n, state="MERGED", created="2026-01-01T00:00:00Z", login="dependabot"):
+        return dict(id="P%d" % n, number=n, title="t", state=state, createdAt=created,
+                    mergedAt=created if state == "MERGED" else None,
+                    closedAt=None if state == "OPEN" else created, url="https://github.com/a/b/pull/%d" % n,
+                    headRefName="dependabot/pip/x-%d" % n, baseRefName="main", body="Bumps x.",
+                    labels={"nodes": [{"name": "dependencies"}]},
+                    author={"__typename": "Bot", "login": login})
+    # Newest first. Open and closed-unmerged PRs count; a PR opened before the window
+    # (created 2024-12-31, merged in 2025) does not, and paging stops there.
+    pages = {None: [pr(1), pr(2, "OPEN"), pr(3, "CLOSED")] + [pr(n) for n in range(4, 8)],
+             "2": [pr(n) for n in range(8, 13)] + [pr(13, created="2024-12-31T23:00:00Z")]}
+    class GH:
+        def graphql(s, q, v):
+            if "pullRequests" in q:
+                assert "states:" not in q                 # any state
+                assert v["cursor"] != "3"                 # must stop at the old PR
+                nxt = {None: "2", "2": "3"}[v["cursor"]]
+                return {"node": {"pullRequests": {"pageInfo": {"hasNextPage": True, "endCursor": nxt},
+                                                  "nodes": pages[v["cursor"]]}}}, {}
+            return {"nodes": [None if i == "P12" else {"id": i, "files": {"pageInfo": {"hasNextPage": False},
+                    "nodes": [{"path": "Dockerfile" if i == "P1" else "uv.lock"}]}} for i in v["ids"]]}, {}
+        def rest(s, *a, **k): return R(422, {})
+    stage4.run(db, GH())
+    rows = list(csv.DictReader(open(C.DATA / "bot_prs.csv")))
+    assert len(rows) == 12 and [r["ecosystem"] for r in rows].count("python") == 10
+    assert list(rows[0]) == stage4.PRS
+    assert {r["pr_number"]: r["state"] for r in rows}["2"] == "OPEN"
+    assert {r["pr_number"]: r["state"] for r in rows}["3"] == "CLOSED"
+    assert "13" not in {r["pr_number"] for r in rows}
+    f = list(csv.DictReader(open(C.DATA / "final_repos.csv")))
+    assert f[0]["bot"] == "dependabot_only" and f[0]["ecosystem"] == "python"
+    stage6.run(db)
+    with pytest.raises(SystemExit): stage6.run(db)        # never overwrites answers
+
+
+def test_client_waits():
+    rs = [R(403, {}, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"}),
+          R(429, {}, {"retry-after": "7"}), R(502, {}), R(200, {"ok": 1})]
+    slept = []
+    s = types.SimpleNamespace(headers={}, request=lambda *a, **k: rs.pop(0))
+    assert GitHub("t", s, slept.append).rest("/x").json() == {"ok": 1}
+    assert 8.0 in slept
+
+
+def test_graphql_rate_limited():
+    rs = [R(200, {"errors": [{"type": "RATE_LIMITED"}]}),
+          R(200, {"data": {"r0": None}, "errors": [{"type": "NOT_FOUND", "path": ["r0"]}]})]
+    s = types.SimpleNamespace(headers={}, request=lambda *a, **k: rs.pop(0))
+    assert GitHub("t", s, lambda x: None).graphql("q") == ({"r0": None}, {"r0": "NOT_FOUND"})
+
+
+def test_pmap_raises_after_yielding():
+    assert sorted(pmap(lambda x: x * 2, range(50))) == [2 * i for i in range(50)]
+    def boom(x):
+        if x == 5: raise Deadline()
+        return x
+    with pytest.raises(Deadline): list(pmap(boom, range(1000)))
+
+
+def test_wait_past_deadline_stops():
+    s = types.SimpleNamespace(headers={}, request=lambda *a, **k: R(429, {}, {"retry-after": "3000"}))
+    g = GitHub("t", s, lambda x: pytest.fail("must not sleep"))
+    g.deadline = time.time() + 60
+    with pytest.raises(Deadline): g.rest("/x")
+
+
+class QuickGH:
+    """Every candidate resolves, passes criteria 1-4, and has 10 uv.lock PRs."""
+    def __init__(s, dies_after=None):
+        s.remaining, s.deadline, s.left, s.seen = {}, None, dies_after, []
+    def pause(s, n): pass
+    def rest(s, path, **k):
+        if path == "/rate_limit":
+            return R(200, {"resources": {x: {"remaining": 5000} for x in ("core", "graphql")}})
+        if "search" in path:
+            return R(200, {"items": []})
+        if path.endswith("/commits"):
+            return R(200, [{}], {"Link": '<https://api.github.com/x?per_page=1&page=150>; rel="last"'})
+        return R(200, [{"total": 2}] * 52)
+    def graphql(s, q, v):
+        if "isFork" in q:
+            if s.left is not None:
+                if s.left == 0: raise Deadline()
+                s.left -= 1
+            out = {}
+            for i in range(len(v) // 2):
+                n = int(v["n%d" % i]); s.seen.append(n)
+                out["r%d" % i] = meta(n, "o/%d" % n)
+            return out, {}
+        if "pullRequests" in q:
+            prs = [dict(id="%s-%d" % (v["id"], k), number=k, title="t", state="MERGED",
+                        createdAt="2026-01-01T00:00:00Z", mergedAt="2026-01-01T00:00:00Z",
+                        closedAt="2026-01-01T00:00:00Z", url="u", baseRefName="main", body="b",
+                        labels={"nodes": []},
+                        headRefName="dependabot/uv/x-1", author={"__typename": "Bot", "login": "dependabot"})
+                   for k in range(10)]
+            return {"node": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": prs}}}, {}
+        return {"nodes": [{"id": i, "files": {"pageInfo": {"hasNextPage": False},
+                "nodes": [{"path": "uv.lock"}]}} for i in v["ids"]]}, {}
+
+
+def fill(db, n=300):
+    with db:
+        db.executemany("insert into candidates values(?,?,?,?)",
+                       [(i, "o/%d" % i, "dependabot[bot]", 1) for i in range(1, n + 1)])
+
+
+def test_quick_covers_everything_when_time_allows(db, monkeypatch, capsys):
+    monkeypatch.setattr(C, "QUICK_CHUNK", 100)
+    fill(db); gh = QuickGH()
+    quick.run(db, 30, gh)
+    assert sorted(gh.seen) == list(range(1, 301))
+    assert len(list(stage4.final_repos(db))) == 300
+    assert "Repos not fully checked: 0" in capsys.readouterr().out
+    assert len(list(csv.DictReader(open(C.DATA / "manual_check.csv")))) == 50
+
+
+def test_quick_deadline_then_resume(db, monkeypatch, capsys):
+    monkeypatch.setattr(C, "QUICK_CHUNK", 100)
+    monkeypatch.setattr(C, "WORKERS", 1)
+    fill(db)
+    quick.run(db, 30, QuickGH(dies_after=5))
+    out = capsys.readouterr().out
+    assert "time limit reached" in out and "Run 'quick' again" in out
+    quick.run(db, 30, QuickGH())
+    assert len(list(stage4.final_repos(db))) == 300
+
+
+def test_quick_refuses_to_mix_with_full_run(db):
+    fill(db); D.set_meta(db, "sample", "all")
+    with pytest.raises(SystemExit): quick.run(db, 30, QuickGH())
+
+
+def test_migrates_merged_only_stage4(tmp_path, monkeypatch, capsys):
+    """A state.db from the merged-only Stage 4 keeps its rows aside and rescans."""
+    monkeypatch.setattr(C, "DATA", tmp_path)
+    old = sqlite3.connect(str(tmp_path / "state.db"))
+    old.executescript("""
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE repos(repo_id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE scans(repo_id INTEGER PRIMARY KEY, status TEXT, collected_at TEXT);
+        CREATE TABLE bot_prs(repo_id INT, pr_number INT, node_id TEXT, bot TEXT, created_at TEXT,
+          merged_at TEXT, head_ref TEXT, title TEXT, segment TEXT, ecosystem TEXT, files TEXT,
+          files_ok INT, PRIMARY KEY(repo_id, pr_number));
+        INSERT INTO repos VALUES(1, 'a/b');
+        INSERT INTO scans VALUES(1, 'ok', 'x');
+        INSERT INTO bot_prs VALUES(1, 5, 'P5', 'dependabot', 'c', 'm', 'h', 't', 's', 'js', '[]', 1);""")
+    old.commit(); old.close()
+    db = D.connect()
+    assert "run stage4" in capsys.readouterr().out
+    assert db.execute("SELECT COUNT(*) FROM bot_prs_merged_only").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 0        # rescan
+    assert db.execute("SELECT COUNT(*) FROM repos").fetchone()[0] == 1        # stages 1-3 kept
+    assert "state" in [r[1] for r in db.execute("PRAGMA table_info(bot_prs)")]
+    db.close()
+    D.connect()                                                               # runs once
+    assert capsys.readouterr().out == ""
+
+
+def test_security_step(db):
+    """Reads PRs from bot_prs (no PR downloads), matches advisories, caches them, exports."""
+    from pipeline import security
+    from pathlib import Path
+    fx = json.loads((Path(__file__).parent / "fixtures" / "dependabot_single.json").read_text())
+    with db:
+        db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
+                   "values(1,'N','a/b','pass','done','js',.97,'{}')")
+        db.execute("insert into commits values(1,'ok',1,'[]','',500)")
+        db.execute("insert into scans values(1,'ok','')")
+        for n in range(1, 11):     # 10 js PRs, so the repo passes criterion 5
+            real = n == 1
+            db.execute("insert into bot_prs values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (1, n, "P%d" % n, "dependabot", "MERGED", "2026-06-01T00:00:00Z",
+                        "2026-06-02T00:00:00Z", "2026-06-02T00:00:00Z", "u%d" % n,
+                        fx["head_ref"] if real else "dependabot/npm_and_yarn/x",
+                        "main", fx["title"] if real else "Bump x", fx["body"] if real else "",
+                        "", None, "js", json.dumps(["package.json"]), 1, ""))
+    adv = {"ghsa_id": "GHSA-xxxx-xxxx-xxxx", "cve_id": "CVE-2026-0001", "severity": "high",
+           "summary": "ReDoS", "published_at": "2026-01-01T00:00:00Z",
+           "vulnerabilities": [{"package": {"name": "minimatch"}, "vulnerable_version_range": "< 11.0.10",
+                                "first_patched_version": "11.0.10"}]}
+    calls = []
+    class GH:
+        def rest_all(s, path, **params):
+            calls.append(params["affects"])
+            return [adv] if params["affects"] == "minimatch@11.0.8" else []
+    security.run(db, GH())
+    assert sorted(calls) == ["minimatch@11.0.10", "minimatch@11.0.8"]
+    rows = {r["pr_number"]: r for r in csv.DictReader(open(C.DATA / "bot_prs.csv"))}
+    assert rows["1"]["is_security_pr"] == "1" and rows["1"]["repo"] == "a/b"
+    assert rows["2"]["is_security_pr"] == "0"
+    pairs = list(csv.DictReader(open(C.DATA / "security_pairs.csv")))
+    assert [(p["pr_number"], p["package"], p["severity"], p["counted"]) for p in pairs] == \
+        [("1", "minimatch", "high", "1")]
+    calls.clear()
+    security.run(db, GH())                                   # rerun: cached, no duplicates
+    assert calls == [] and len(list(csv.DictReader(open(C.DATA / "security_pairs.csv")))) == 1
+
+
+def test_security_interrupt_still_writes_csvs(db, capsys):
+    from pipeline import security
+    with db:
+        db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
+                   "values(1,'N','a/b','pass','done','js',.97,'{}')")
+        db.execute("insert into commits values(1,'ok',1,'[]','',500)")
+        db.execute("insert into scans values(1,'ok','')")
+        for n in range(1, 11):
+            db.execute("insert into bot_prs values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (1, n, "P%d" % n, "dependabot", "OPEN", "2026-06-01T00:00:00Z", None, None, "u",
+                        "dependabot/npm_and_yarn/x", "main", "Bump x", "Bumps [x](y) from 1.0.0 to 1.0.1.",
+                        "", None, "js", json.dumps(["package.json"]), 1, ""))
+    class GH:
+        def rest_all(s, path, **params):
+            raise KeyboardInterrupt
+    security.run(db, GH())
+    assert "Interrupted after 0 of 1 repos" in capsys.readouterr().out
+    assert len(list(csv.DictReader(open(C.DATA / "bot_prs.csv")))) == 10
+
+
+# --- quick --per-bot ---------------------------------------------------------------------
+
+from pipeline import sampling
+
+RENOVATE = set(range(241, 301))          # repos 241-300 have Renovate PRs, 221-260 both bots
+
+
+class PerBotGH(QuickGH):
+    """Repos in RENOVATE get 10 Renovate PRs, the rest 10 Dependabot PRs."""
+    def graphql(s, q, v):
+        data, errs = super().graphql(q, v)
+        if "pullRequests" in q and int(v["id"][1:]) in RENOVATE:
+            for p in data["node"]["pullRequests"]["nodes"]:
+                p["author"] = {"__typename": "Bot", "login": "renovate"}
+                p["headRefName"] = "renovate/x"
+        return data, errs
+
+
+def fill_two_bots(db):
+    rows = [(i, "o/%d" % i, "dependabot[bot]", 1) for i in range(1, 261)]
+    rows += [(i, "o/%d" % i, "renovate[bot]", 1) for i in range(221, 301)]
+    with db:
+        db.executemany("insert into candidates values(?,?,?,?)", rows)
+
+
+def check_samples_are_prefixes(db):
+    orders = sampling.bot_orders(db)
+    done = {r[0] for r in db.execute("select repo_id from repos")}
+    for b, cur in sampling.cursors(db).items():
+        assert set(orders[b][:cur]) <= done          # every repo before the cursor was processed
+
+
+def test_quick_per_bot_stops_at_target(db, monkeypatch, capsys):
+    monkeypatch.setattr(C, "QUICK_CHUNK", 20)
+    fill_two_bots(db); gh = PerBotGH()
+    assert quick.run(db, 30, gh, per_bot=5) is True
+    assert len(gh.seen) < 300                         # stopped early
+    final = sampling.annotate(db, list(stage4.final_repos(db)))
+    for b in C.BOTS:
+        group = [f for f in final if f["bot"] == b + "_only" and f["in_sample"]]
+        assert len(group) >= 5 and all(f["sample_position"] for f in group)
+    check_samples_are_prefixes(db)
+    assert "renovate_only" in capsys.readouterr().out
+    rows = list(csv.DictReader(open(C.DATA / "final_repos.csv")))
+    assert {"in_sample", "sample_position"} <= set(rows[0])
+
+    # A larger target continues the same orders
+    assert quick.run(db, 30, gh, per_bot=12) is True
+    check_samples_are_prefixes(db)
+    counts = sampling.group_counts(list(stage4.final_repos(db)),
+                                   sampling.samples(db, sampling.bot_orders(db)))
+    assert min(counts.values()) >= 12
+
+
+def test_quick_per_bot_stops_when_candidates_run_out(db, monkeypatch, capsys):
+    monkeypatch.setattr(C, "QUICK_CHUNK", 50)
+    fill_two_bots(db)
+    assert quick.run(db, 30, PerBotGH(), per_bot=1000) is True     # nothing left to draw
+    assert "Every candidate of dependabot, renovate has been checked" in capsys.readouterr().out
+    assert db.execute("select count(*) from repos").fetchone()[0] == 300
+
+
+def test_quick_per_bot_not_done_while_time_runs_out(db, monkeypatch):
+    monkeypatch.setattr(C, "QUICK_CHUNK", 20)
+    monkeypatch.setattr(C, "WORKERS", 1)
+    fill_two_bots(db)
+    assert quick.run(db, 30, PerBotGH(dies_after=3), per_bot=1000) is False
+
+
+def test_quick_per_bot_builds_on_uniform_prefix(db, monkeypatch):
+    monkeypatch.setattr(C, "QUICK_CHUNK", 30)
+    fill_two_bots(db)
+    order = sampling.shuffled_candidates(db)
+    quick.next_chunk(db, order)                       # what an earlier uniform run did
+    orders = sampling.bot_orders(db, order)
+    sampling.start(db, order, orders)
+    first30 = set(order[:30])
+    for b, cur in sampling.cursors(db).items():
+        assert set(orders[b][:cur]) == first30 & set(orders[b])
+    with pytest.raises(SystemExit):                   # uniform mode is refused from now on
+        quick.run(db, 30, PerBotGH())
+
+
+def test_per_bot_refuses_non_prefix_state(db):
+    fill_two_bots(db)
+    order = sampling.shuffled_candidates(db)
+    with db:
+        quick.add_repos(db, [order[5]])
+    with pytest.raises(SystemExit):
+        sampling.start(db, order, sampling.bot_orders(db, order))
+
+
+def test_priority_alternates_sampled_groups():
+    final = [{"repo_id": 1, "bot": "dependabot_only", "in_sample": True, "sample_position": 2},
+             {"repo_id": 2, "bot": "dependabot_only", "in_sample": True, "sample_position": 1},
+             {"repo_id": 3, "bot": "renovate_only", "in_sample": True, "sample_position": 7},
+             {"repo_id": 4, "bot": "both", "in_sample": True},
+             {"repo_id": 5, "bot": "renovate_only", "in_sample": False, "sample_position": None}]
+    assert [f["repo_id"] for f in sampling.priority(final)] == [2, 3, 1, 4, 5]
+
+
+# --- criteria added later: created, last commit, total commits ----------------------------
+
+def test_dates_and_commits_criteria():
+    from pipeline.classify import utc
+    assert utc("2026-06-01T01:00:00+02:00") == "2026-05-31T23:00:00Z"      # offsets normalised
+    ok = dict(created_at="2023-12-31T23:59:59Z", last_commit_at="2026-06-01T00:00:00Z")
+    assert K.check_repo(0, 0, 10, "js", .95, **ok) == "pass"
+    assert K.check_repo(0, 0, 10, "js", .95, "2024-01-01T00:00:00Z", ok["last_commit_at"]) == "created"
+    assert K.check_repo(0, 0, 10, "js", .95, ok["created_at"], "2026-05-31T23:59:59Z") == "last_commit"
+    assert K.check_repo(0, 0, 10, "js", .95, ok["created_at"], "") == "last_commit"   # empty repo
+    assert K.check_repo(0, 0, 10, "js", .95) == "pass"                    # dates not looked up yet
+
+
+def test_recheck_requeues_old_lookups_and_applies_criteria(db):
+    with db:
+        db.executemany("insert into repos(repo_id,lookup_name,status,stars,is_fork,is_archived,"
+                       "primary_language,languages,total_bytes,verdict,created_at,last_commit_at) "
+                       "values(?,?,?,?,0,0,'Python','{\"Python\": 100}',100,'pass',?,?)", [
+            (1, "a/old", "done", 50, None, None),                               # before the dates
+            (2, "a/young", "done", 50, "2025-03-01T00:00:00Z", "2026-11-01T00:00:00Z"),
+            (3, "a/fine", "done", 50, "2019-03-01T00:00:00Z", "2026-11-01T00:00:00Z")])
+    stage2.recheck(db)
+    got = {r[0]: (r[1], r[2]) for r in db.execute("select repo_id, status, verdict from repos")}
+    assert got == {1: ("pending", "pass"), 2: ("done", "created"), 3: ("done", "pass")}
+
+
+def test_final_repos_need_100_commits(db):
+    with db:
+        db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
+                   "values(1,'N','a/b','pass','done','python',.97,'{}')")
+        db.execute("insert into commits values(1,'ok',1,'[]','',99)")
+        db.execute("insert into scans values(1,'ok','')")
+        for n in range(1, 11):
+            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem) values(1,?,'dependabot','python')", (n,))
+    assert list(stage4.final_repos(db)) == []
+    with db:
+        db.execute("update commits set total_commits=100")
+    assert len(list(stage4.final_repos(db))) == 1

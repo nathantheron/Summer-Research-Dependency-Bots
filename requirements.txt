@@ -1,7 +1,14 @@
-requests>=2.31
+requests>=2.31,<3
+
+# pipeline Stage 1 (GH Archive on BigQuery)
+google-cloud-bigquery>=3.11,<4
 
 # analysis/ (time_to_close.py and the notebook)
 pandas
 matplotlib
 scipy
+lifelines
 ipykernel
+
+# tests
+pytest>=7,<9

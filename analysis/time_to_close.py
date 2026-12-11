@@ -1,14 +1,14 @@
 """How long bot PRs stay open, per repo and per advisory severity.
 
 Usage:
-    python3 analysis/time_to_close.py data/derived/<run>
+    python3 analysis/time_to_close.py [data]
 
-Reads prs.csv and security_pairs.csv from the run folder, prints summary tables, and writes
-them (plus a per-PR table) to <run>/analysis/.
+Reads bot_prs.csv and security_pairs.csv (written by `python -m pipeline security`) from the
+data folder, prints summary tables, and writes them (plus a per-PR table) to data/analysis/.
 
 Definitions:
-- hours_to_close: pr_closed_at - pr_created_at, for merged PRs and PRs closed without merging.
-- hours_to_merge: pr_merged_at - pr_created_at, for merged PRs only.
+- hours_to_close: closed_at - created_at, for merged PRs and PRs closed without merging.
+- hours_to_merge: merged_at - created_at, for merged PRs only.
 - Open PRs have no close time. They are counted in n_open but left out of the time
   statistics, so long-running open PRs make the medians look shorter than they really are.
 - A PR's severity is the highest severity among its *counted* advisory pairs. Non-security
@@ -25,20 +25,27 @@ import pandas as pd
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "none"]
 
 
-def load(run_dir: Path) -> pd.DataFrame:
+def load(data_dir: Path) -> pd.DataFrame:
     """One row per PR, with outcome, durations, and highest counted severity."""
-    prs = pd.read_csv(run_dir / "prs.csv", dtype={"is_security_pr": str})
-    pairs = pd.read_csv(run_dir / "security_pairs.csv", dtype={"counted": str})
+    prs = pd.read_csv(data_dir / "bot_prs.csv")
+    pairs = pd.read_csv(data_dir / "security_pairs.csv")
+    if prs["is_security_pr"].isna().all() and len(prs):
+        raise SystemExit("bot_prs.csv has no security results yet: run `python -m pipeline security`.")
+    pending = prs["is_security_pr"].isna()
+    if pending.any():   # repos the security step has not reached yet
+        print(f"WARNING: {prs.loc[pending, 'repo'].nunique()} repos ({pending.sum()} PRs) have no "
+              "security results yet and are left out; rerun `python -m pipeline security`.")
+        prs = prs[~pending].copy()
 
-    for col in ("pr_created_at", "pr_merged_at", "pr_closed_at"):
+    for col in ("created_at", "merged_at", "closed_at"):
         prs[col] = pd.to_datetime(prs[col], utc=True)
-    prs["is_security_pr"] = prs["is_security_pr"].str.lower() == "true"
+    prs["is_security_pr"] = prs["is_security_pr"].fillna(0).astype(int) == 1
 
-    prs["outcome"] = prs["pr_state"].map({"MERGED": "merged", "CLOSED": "closed_unmerged", "OPEN": "open"})
-    prs["hours_to_close"] = (prs["pr_closed_at"] - prs["pr_created_at"]).dt.total_seconds() / 3600
-    prs["hours_to_merge"] = (prs["pr_merged_at"] - prs["pr_created_at"]).dt.total_seconds() / 3600
+    prs["outcome"] = prs["state"].map({"MERGED": "merged", "CLOSED": "closed_unmerged", "OPEN": "open"})
+    prs["hours_to_close"] = (prs["closed_at"] - prs["created_at"]).dt.total_seconds() / 3600
+    prs["hours_to_merge"] = (prs["merged_at"] - prs["created_at"]).dt.total_seconds() / 3600
 
-    counted = pairs[pairs["counted"].str.lower() == "true"].copy()
+    counted = pairs[pairs["counted"].astype(int) == 1].copy()
     rank = {s: i for i, s in enumerate(SEVERITY_ORDER)}
     counted["sev_rank"] = counted["severity"].str.lower().map(rank).fillna(rank["none"])
     worst = (counted.groupby(["repo", "pr_number"])["sev_rank"].min()
@@ -86,10 +93,11 @@ def severity_by_repo(df: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("run_dir", type=Path, help="a run folder, e.g. data/derived/20261209T010414Z_either")
+    parser.add_argument("data_dir", type=Path, nargs="?", default=Path("data"),
+                        help="folder with bot_prs.csv and security_pairs.csv (default: data)")
     args = parser.parse_args()
 
-    prs = load(args.run_dir)
+    prs = load(args.data_dir)
     security = prs[prs["is_security_pr"]]
     tables = {
         "by_repo_security.csv": summarise(security, ["repo", "bot"]),
@@ -98,10 +106,10 @@ def main() -> None:
         "by_bot_severity.csv": summarise(prs, ["bot", "severity"]),
     }
 
-    out_dir = args.run_dir / "analysis"
+    out_dir = args.data_dir / "analysis"
     out_dir.mkdir(exist_ok=True)
-    cols = ["repo", "bot", "pr_number", "pr_url", "pr_title", "is_security_pr", "severity", "outcome",
-            "pr_created_at", "pr_merged_at", "pr_closed_at", "hours_to_close", "hours_to_merge"]
+    cols = ["repo", "bot", "pr_number", "url", "title", "is_security_pr", "severity", "outcome",
+            "created_at", "merged_at", "closed_at", "hours_to_close", "hours_to_merge"]
     prs[cols].to_csv(out_dir / "pr_durations.csv", index=False)
 
     pd.set_option("display.width", 200)

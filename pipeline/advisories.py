@@ -4,6 +4,8 @@ Uses GET /advisories?type=reviewed&ecosystem=<eco>&affects=<package>@<version>,
 so GitHub's own range logic decides whether a version is affected. That avoids
 re-implementing version comparison for every ecosystem.
 
+Answers are cached in state.db (table advisories) with the time they were fetched.
+
 Limitation: this is the advisory database as it is *today*. Advisories edited or
 withdrawn since a PR was opened are seen in their current form. Rebuilding the
 database as it was at each PR's creation (from the github/advisory-database Git
@@ -12,10 +14,10 @@ history) is a later step in the research plan.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from .cache import Cache
-from .github import GitHubClient
+from .db import now
 
 _KEEP = (
     "ghsa_id",
@@ -32,29 +34,24 @@ _KEEP = (
 
 
 class AdvisoryLookup:
-    def __init__(self, client: GitHubClient | None, cache: Cache):
-        self.client = client
-        self.cache = cache
+    def __init__(self, gh, db):
+        self.gh = gh            # pipeline.github.GitHub, or None to use the cache only
+        self.db = db
         self.api_calls = 0
         self.cache_hits = 0
 
     def affecting(self, ecosystem: str, package: str, version: str) -> list[dict[str, Any]]:
         key = f"{ecosystem}|{package}|{version}"
-        hit = self.cache.get("advisories", key)
-        if hit is not None:
+        row = self.db.execute("SELECT value FROM advisories WHERE key=?", (key,)).fetchone()
+        if row is not None:
             self.cache_hits += 1
-            return hit["value"]
-        if self.client is None:
+            return json.loads(row[0])
+        if self.gh is None:
             raise RuntimeError("Advisory not cached and no GitHub client available")
-        params = {
-            "type": "reviewed",
-            "ecosystem": ecosystem,
-            "affects": f"{package}@{version}",
-            "per_page": 100,
-        }
         self.api_calls += 1
         slim = []
-        for adv in self.client.rest_paginate("/advisories", params):
+        for adv in self.gh.rest_all("/advisories", type="reviewed", ecosystem=ecosystem,
+                                    affects=f"{package}@{version}", per_page=100):
             item = {k: adv.get(k) for k in _KEEP}
             item["ranges"] = [
                 {
@@ -66,5 +63,7 @@ class AdvisoryLookup:
                 if ((v.get("package") or {}).get("name") or "").lower() == package.lower()
             ]
             slim.append(item)
-        self.cache.put("advisories", key, slim)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO advisories VALUES(?,?,?)",
+                            (key, json.dumps(slim), now()))
         return slim

@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from botsec.parsing import clean_version, parse_pr, strip_details
+from pipeline.parsing import clean_version, parse_pr, strip_details
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
