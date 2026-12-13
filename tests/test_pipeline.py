@@ -295,8 +295,9 @@ def test_migrates_merged_only_stage4(tmp_path, monkeypatch, capsys):
 
 
 def test_security_step(db):
-    """Reads PRs from bot_prs (no PR downloads), matches advisories, caches them, exports."""
+    """Reads PRs from bot_prs (no PR downloads), matches advisories locally, exports."""
     from pipeline import security
+    from pipeline.advisory_db import LocalAdvisories, index_of
     from pathlib import Path
     fx = json.loads((Path(__file__).parent / "fixtures" / "dependabot_single.json").read_text())
     with db:
@@ -312,26 +313,23 @@ def test_security_step(db):
                         fx["head_ref"] if real else "dependabot/npm_and_yarn/x",
                         "main", fx["title"] if real else "Bump x", fx["body"] if real else "",
                         "", None, "js", json.dumps(["package.json"]), 1, ""))
-    adv = {"ghsa_id": "GHSA-xxxx-xxxx-xxxx", "cve_id": "CVE-2026-0001", "severity": "high",
-           "summary": "ReDoS", "published_at": "2026-01-01T00:00:00Z",
-           "vulnerabilities": [{"package": {"name": "minimatch"}, "vulnerable_version_range": "< 11.0.10",
-                                "first_patched_version": "11.0.10"}]}
-    calls = []
-    class GH:
-        def rest_all(s, path, **params):
-            calls.append(params["affects"])
-            return [adv] if params["affects"] == "minimatch@11.0.8" else []
-    security.run(db, GH())
-    assert sorted(calls) == ["minimatch@11.0.10", "minimatch@11.0.8"]
+    adv = {"id": "GHSA-xxxx-xxxx-xxxx", "aliases": ["CVE-2026-0001"], "summary": "ReDoS",
+           "published": "2026-01-01T00:00:00Z", "database_specific": {"severity": "HIGH"},
+           "affected": [{"package": {"ecosystem": "npm", "name": "minimatch"},
+                         "ranges": [{"type": "ECOSYSTEM",
+                                     "events": [{"introduced": "0"}, {"fixed": "11.0.10"}]}]}]}
+    lookup = LocalAdvisories(index_of([adv]), "abc123", "2026-12-11T00:00:00Z")
+    security.run(db, lookup=lookup)
     rows = {r["pr_number"]: r for r in csv.DictReader(open(C.DATA / "bot_prs.csv"))}
     assert rows["1"]["is_security_pr"] == "1" and rows["1"]["repo"] == "a/b"
     assert rows["2"]["is_security_pr"] == "0"
     pairs = list(csv.DictReader(open(C.DATA / "security_pairs.csv")))
     assert [(p["pr_number"], p["package"], p["severity"], p["counted"]) for p in pairs] == \
         [("1", "minimatch", "high", "1")]
-    calls.clear()
-    security.run(db, GH())                                   # rerun: cached, no duplicates
-    assert calls == [] and len(list(csv.DictReader(open(C.DATA / "security_pairs.csv")))) == 1
+    security.run(db, lookup=lookup)                          # rerun: no duplicates
+    assert len(list(csv.DictReader(open(C.DATA / "security_pairs.csv")))) == 1
+    meta = json.loads(db.execute("SELECT value FROM meta WHERE key LIKE 'security:%'").fetchone()[0])
+    assert "abc123" in meta["advisory_source"]
 
 
 def test_security_interrupt_still_writes_csvs(db, capsys):
@@ -346,10 +344,13 @@ def test_security_interrupt_still_writes_csvs(db, capsys):
                        (1, n, "P%d" % n, "dependabot", "OPEN", "2026-06-01T00:00:00Z", None, None, "u",
                         "dependabot/npm_and_yarn/x", "main", "Bump x", "Bumps [x](y) from 1.0.0 to 1.0.1.",
                         "", None, "js", json.dumps(["package.json"]), 1, ""))
-    class GH:
-        def rest_all(s, path, **params):
+    class Lookup:
+        cache_hits, unparsed = 0, {}
+        def affecting(s, *a):
             raise KeyboardInterrupt
-    security.run(db, GH())
+        def source(s):
+            return "test"
+    security.run(db, lookup=Lookup())
     assert "Interrupted after 0 of 1 repos" in capsys.readouterr().out
     assert len(list(csv.DictReader(open(C.DATA / "bot_prs.csv")))) == 10
 

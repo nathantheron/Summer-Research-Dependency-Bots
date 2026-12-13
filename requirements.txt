@@ -1,4 +1,5 @@
 requests>=2.31,<3
+packaging>=23        # version ordering for advisory matching (PEP 440)
 
 # pipeline Stage 1 (GH Archive on BigQuery)
 google-cloud-bigquery>=3.11,<4

@@ -79,7 +79,7 @@ def run(db, minutes, gh=None, ask=input, tty=None, per_bot=None):
     stage2.recheck(db)                 # criteria may have changed in config.py
 
     end = clock["start"] + 60 * minutes - 60            # 1 min left for writing files
-    recall = not (C.DATA / "recall_sample.csv").exists()
+    recall = not stage4.find_output("recall_sample.csv")
     main_end = end - (300 if recall else 0)
     order = sampling.shuffled_candidates(db)
     orders = None
@@ -135,8 +135,8 @@ def run(db, minutes, gh=None, ask=input, tty=None, per_bot=None):
         except Deadline:
             print("Recall check did not finish; run stage5 separately.")
     stage4.export(db)
-    if (C.DATA / "manual_check.csv").exists():
-        print("data/manual_check.csv kept; it does not cover newly added repos.")
+    if stage4.find_output("manual_check.csv"):
+        print("%s kept; it does not cover newly added repos." % stage4.find_output("manual_check.csv"))
     elif any(True for _ in stage4.final_repos(db)):
         stage6.run(db)
 

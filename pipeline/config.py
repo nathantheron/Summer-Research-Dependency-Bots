@@ -2,6 +2,9 @@
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent.parent / "data"
+ADVISORY_DB = DATA / "advisory-database"   # pinned clone of github/advisory-database
+RUNS = "runs"   # each run's CSVs go to DATA/runs/<UTC time>_<command>/, never overwritten
+OUT = None      # this run's folder, set by __main__; None = DATA (tests, imports)
 
 # Window: PR createdAt in [START, END_EXCLUSIVE), UTC, PRs in any state; covers
 # 2025-01-01..2026-11-30.

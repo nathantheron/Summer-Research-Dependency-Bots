@@ -76,7 +76,12 @@ def connect(path=None):
     path = path or C.DATA / "state.db"
     if path != ":memory:":
         C.DATA.mkdir(exist_ok=True)
-    db = sqlite3.connect(str(path))
+    # Wait up to 60 s for a lock instead of 5, and use write-ahead logging, so that reading
+    # state.db elsewhere (the notebook, analysis scripts) never makes a running stage fail
+    # with "database is locked".
+    db = sqlite3.connect(str(path), timeout=60)
+    if path != ":memory:":
+        db.execute("PRAGMA journal_mode=WAL")
     db.row_factory = sqlite3.Row
     db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
     migrate(db)

@@ -1,8 +1,9 @@
 """Security step: which bot PRs of the final repos fix a known vulnerability.
 
 Reads the PRs Stage 4 saved (no new PR downloads), works out what each one updates
-(parsing.py), and checks the old and new versions against the GitHub Advisory Database
-(advisories.py, matching.py). A (PR, advisory) pair counts when:
+(parsing.py), and checks the old and new versions against a pinned local snapshot of the
+GitHub Advisory Database (advisory_db.py, matching.py; no API calls). A (PR, advisory)
+pair counts when:
   1. the old version is affected by a GitHub-reviewed advisory,
   2. the new version is not,
   3. the advisory was published before the PR was opened,
@@ -11,17 +12,18 @@ A security PR has at least one counted pair. The bots' own security markers are 
 but not used for counting.
 
 Results go to tables pr_security / security_pairs and to bot_prs.csv /
-security_pairs.csv. Every run recomputes them; advisory answers are cached.
+security_pairs.csv. Every run recomputes them for every final repo; the snapshot's commit
+is recorded in meta (security:<time>).
 """
 import json
 
 from . import config as C
-from .advisories import AdvisoryLookup
+from .advisory_db import LocalAdvisories
 from .db import set_meta, now
 from .matching import MatchOptions, match_update
 from .parsing import parse_pr
 from .sampling import annotate, priority
-from .stage4 import final_repos, export
+from .stage4 import final_repos, export, out_dir
 
 PAIR_COLS = ["ecosystem", "package", "old_version", "new_version", "ecosystem_source",
              "ghsa_id", "cve_id", "severity", "advisory_summary", "advisory_published_at",
@@ -56,9 +58,11 @@ def analyse_pr(pr, lookup, options):
     return info, pairs
 
 
-def run(db, gh, include_actions=False, require_cve=False):
+def run(db, gh=None, include_actions=False, require_cve=False, lookup=None):
+    """gh is unused (kept for the command line); lookup defaults to the local snapshot."""
     options = MatchOptions(include_actions=include_actions, require_cve=require_cve)
-    lookup = AdvisoryLookup(gh, db)
+    lookup = lookup or LocalAdvisories.open(C.ADVISORY_DB)
+    print("Advisories: " + lookup.source(), flush=True)
     # In per-bot mode the sampled repos go first, alternating between the bots, so an
     # interrupted run covers the first repos of both groups.
     final = priority(annotate(db, list(final_repos(db))))
@@ -96,10 +100,11 @@ def run(db, gh, include_actions=False, require_cve=False):
               "again to finish (finished lookups are cached)." % (done, len(final)))
     set_meta(db, "security:%s" % now(), json.dumps({
         "repos_done": done, "repos": len(final), "include_actions": include_actions, "require_cve": require_cve,
-        "advisory_api_calls": lookup.api_calls, "advisory_cache_hits": lookup.cache_hits,
-        "advisory_source": "GitHub Advisory Database via REST GET /advisories "
-                           "(type=reviewed), state at fetch time"}))
+        "advisory_lookups": lookup.cache_hits,
+        "advisory_versions_not_comparable": len(lookup.unparsed),
+        "advisory_source": lookup.source()}))
     export(db)
-    print("Security PRs: %d of %d bot PRs in %d of %d repos (advisory API calls: %d, cached: %d)"
-          % (n_security, n_prs, done, len(final), lookup.api_calls, lookup.cache_hits))
-    print("Wrote %s and %s" % (C.DATA / "bot_prs.csv", C.DATA / "security_pairs.csv"))
+    print("Security PRs: %d of %d bot PRs in %d of %d repos (%d version lookups, %d versions "
+          "not comparable)" % (n_security, n_prs, done, len(final), lookup.cache_hits,
+                               len(lookup.unparsed)))
+    print("Wrote %s and %s" % (out_dir() / "bot_prs.csv", out_dir() / "security_pairs.csv"))

@@ -221,8 +221,23 @@ def final_repos(db):
             yield row
 
 
+def out_dir():
+    """Folder this run writes its CSVs to."""
+    return C.OUT or C.DATA
+
+
+def find_output(name):
+    """Newest earlier copy of an output file: the latest run folder that has it, else data/."""
+    runs = C.DATA / C.RUNS
+    for folder in sorted(runs.iterdir(), reverse=True) if runs.is_dir() else ():
+        if (folder / name).exists():
+            return folder / name
+    return C.DATA / name if (C.DATA / name).exists() else None
+
+
 def write(name, fields, rows):
-    with open(C.DATA / name, "w", newline="", encoding="utf-8") as f:
+    out_dir().mkdir(parents=True, exist_ok=True)
+    with open(out_dir() / name, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fields, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)

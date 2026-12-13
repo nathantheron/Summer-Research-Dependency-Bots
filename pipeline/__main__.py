@@ -3,6 +3,8 @@ import argparse
 import json
 import platform
 import shutil
+import sys
+import time
 
 from . import config as C
 from . import db as D
@@ -33,15 +35,55 @@ SNAPSHOT_FILES = ("final_repos.csv", "bot_prs.csv", "security_pairs.csv")
 
 
 def snapshot(name):
-    """Freeze the current CSVs in data/snapshots/NAME/ so the analysis can read them while
-    later runs rewrite data/."""
+    """Copy the newest CSVs (from the latest run folders) to data/snapshots/NAME/ under a
+    name of your choosing."""
+    from .stage4 import find_output
     dest = C.DATA / "snapshots" / name
     if dest.exists():
         raise SystemExit("%s already exists; pick another name." % dest)
     dest.mkdir(parents=True)
     for f in SNAPSHOT_FILES:
-        shutil.copy2(C.DATA / f, dest / f)
-    print("Copied %s to %s" % (", ".join(SNAPSHOT_FILES), dest))
+        shutil.copy2(find_output(f), dest / f)
+        print("Copied %s to %s" % (find_output(f), dest / f))
+
+
+# Commands that write CSVs. Each run gets its own folder, so no run overwrites another.
+WRITES = ("quick", "stage4", "stage5", "stage6", "security")
+
+
+class Tee:
+    """Writes to the console and to the run's log file."""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+    def __getattr__(self, name):          # isatty, encoding, ... come from the console
+        return getattr(self.streams[0], name)
+
+
+def start_run_folder(command, args):
+    """data/runs/<UTC time>_<command>/ with run.json; everything printed also goes to run.log."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    folder = C.DATA / C.RUNS / ("%s_%s" % (stamp, command))
+    n = 1
+    while folder.exists():
+        n += 1
+        folder = C.DATA / C.RUNS / ("%s_%s_%d" % (stamp, command, n))
+    folder.mkdir(parents=True)
+    C.OUT = folder
+    (folder / "run.json").write_text(json.dumps(
+        {"command": command, "arguments": {k: v for k, v in args.items() if k != "command"},
+         "started_at": D.now(), "python": platform.python_version()}, indent=2))
+    log = open(folder / "run.log", "a", encoding="utf-8", buffering=1)
+    sys.stdout, sys.stderr = Tee(sys.stdout, log), Tee(sys.stderr, log)
+    print("Writing this run's files to %s" % folder)
 
 
 def main():
@@ -71,6 +113,8 @@ def main():
     db = D.connect()
     if a.command == "status":
         return status(db)
+    if a.command in WRITES:
+        start_run_folder(a.command, vars(a))
     D.set_meta(db, "run:%s:%s" % (a.command, D.now()), json.dumps(
         {"python": platform.python_version(), "config": {
             k: repr(v) for k, v in vars(C).items() if k.isupper()}}))

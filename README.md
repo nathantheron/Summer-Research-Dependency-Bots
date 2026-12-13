@@ -15,7 +15,7 @@ One pipeline (`pipeline/`), then the analysis (`analysis/`):
 | Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 10 bot PRs → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
 | Stage 5 | `stage5` | Recall check: how many independently sampled bot repos Stage 1 found | GitHub search |
 | Stage 6 | `stage6` | Random sample of final repos for manual checking | – |
-| Security | `security` | Which bot PRs fix a known vulnerability → `security_pairs.csv` and the security columns of `bot_prs.csv` | GitHub Advisory Database (REST) |
+| Security | `security` | Which bot PRs fix a known vulnerability → `security_pairs.csv` and the security columns of `bot_prs.csv` | GitHub Advisory Database (local snapshot of `github/advisory-database`) |
 | Analysis | `analysis/time_to_close.py` | Time to close / merge by severity, per repo and pooled | pandas, SciPy, matplotlib |
 
 ```bash
@@ -69,11 +69,11 @@ and refreshes the security results every hour until both groups are full:
     caffeinate -i sh -c 'while true; do python -m pipeline quick --per-bot 500 --minutes 60; code=$?;
         python -m pipeline security || exit 1; [ $code -eq 75 ] || break; done'
 
-### Snapshots (analyse while the pipeline runs)
-    python -m pipeline snapshot 25x25    # copies the three CSVs to data/snapshots/25x25/
+### Snapshots (name a set of results)
+    python -m pipeline snapshot 25x25    # copies the newest three CSVs to data/snapshots/25x25/
 
-Pipeline runs rewrite `data/*.csv`. Set `SNAPSHOT = "25x25"` in the notebook to read the frozen
-copy instead.
+Runs no longer overwrite each other (see Outputs), so a snapshot only gives a result set a name.
+Set `SNAPSHOT = "25x25"` in the notebook to read it.
 
 ### Full census (days)
     python -m pipeline stage1    # dry run, then asks before querying BigQuery
@@ -85,8 +85,15 @@ copy instead.
     python -m pipeline security --require-cve       # only advisories with a CVE ID
     python -m pipeline security --include-actions   # also count GitHub Actions updates
 
-Uses the PRs Stage 4 saved, so it downloads no PRs, only advisory answers (cached). Rerun it
-whenever Stage 4 adds repos.
+Uses the PRs Stage 4 saved and a local snapshot of the GitHub Advisory Database, so it makes
+no API calls and takes about a minute for all repos. Rerun it whenever Stage 4 adds repos; it
+recomputes every repo, so all results come from the same snapshot.
+
+The snapshot is a shallow clone of `github/advisory-database` (only
+`advisories/github-reviewed`) in `data/advisory-database/`, made on the first run and never
+updated automatically. Its commit is printed and stored with each run (`meta`,
+`security:<time>`) — cite it in the paper. To move to a newer snapshot:
+`git -C data/advisory-database pull`, then rerun `security`.
 
 State is kept in `data/state.db`; every stage can be interrupted and rerun. If you change a
 criterion in `config.py`, the next `quick` or `stage2` run re-applies it to repos already looked
@@ -96,6 +103,12 @@ parameters and the BigQuery job are logged in its `meta` table. Study parameters
 
 ## Outputs (`data/`, git-ignored; timestamps UTC)
 
+Every command that writes CSVs (`quick`, `stage4`, `stage5`, `stage6`, `security`) writes them
+to a new folder, `data/runs/<UTC time>_<command>/`, with `run.json` (command and arguments) and
+`run.log` (everything it printed). No run overwrites another run's files. `data/state.db` is
+shared by all runs (it is the cache and the resume point). The notebook reads the newest
+`*_security` folder unless you set `RUN`.
+
 | File | Contents |
 |---|---|
 | `final_repos.csv` | Selected repos: bot label (`dependabot_only` / `renovate_only` / `both`), language, stars, commits, bot PR counts by ecosystem |
@@ -103,7 +116,8 @@ parameters and the BigQuery job are logged in its `meta` table. Study parameters
 | `security_pairs.csv` | One row per (PR, advisory) pair: package, versions, GHSA/CVE ID, severity, advisory dates, `counted` |
 | `dependabot_segments.csv` | Dependabot branch segment × file-based class |
 | `recall_sample.csv`, `manual_check.csv` | Stage 5 recall sample, Stage 6 manual check |
-| `state.db` | Everything above plus PR bodies and cached advisory answers (`advisories`, with `fetched_at`) |
+| `state.db` | Everything above plus PR bodies; `advisories` holds REST answers from before the local snapshot (no longer used) |
+| `advisory-database/` | The pinned advisory snapshot (Git clone) and its index |
 | `analysis/` | Tables written by `analysis/time_to_close.py` |
 
 ## How the security step works
@@ -120,8 +134,17 @@ parameters and the BigQuery job are logged in its `meta` table. Study parameters
    3. the advisory was published before the PR was opened,
    4. the advisory is not withdrawn.
 
-   GitHub's own `GET /advisories?affects=package@version` decides whether a version is
-   affected, so no version comparison is reimplemented here.
+   Advisories come from a pinned local snapshot of the GitHub Advisory Database
+   (`pipeline/advisory_db.py`). A version is affected if it lies in one of the advisory's
+   ranges (introduced → fixed / last affected) and within the range GitHub displays, compared
+   with the ecosystem's own version rules (`pipeline/versions.py`: PEP 440 for pip, SemVer
+   for npm, …). Package names compare as the registry does (PEP 503 for pip).
+
+   Checked against GitHub's own `GET /advisories?affects=package@version` answers: 43,405 of
+   43,430 cached lookups agreed, and on 95,839 bot PRs the security label differed for 5
+   (Renovate; non-release versions such as `21.0.0-next` and `14.x`, which GitHub reads
+   loosely). The local snapshot also finds pip advisories filed under another spelling
+   (`jupyter_server` for `jupyter-server`) that the REST lookup missed.
 3. A **security PR** is a PR with at least one counted pair.
 
 The bots' own security markers are recorded but **not** used for counting: Renovate's
@@ -151,9 +174,9 @@ Repo selection:
 - Stage 2 looks up the repo name with the most events, then falls back to repo id.
 
 Security matching:
-- **Today's advisory database.** Advisories are looked up as they are now, not as they
-  were when each PR was opened. Rebuilding the historical database from
-  `github/advisory-database`'s Git history is still to do.
+- **One advisory snapshot, not history.** Advisories are matched as they are in the pinned
+  snapshot, not as they were when each PR was opened. Rebuilding the database at each PR's
+  date from `github/advisory-database`'s Git history is still to do.
 - **Versions come from PR text, not lockfiles.** Updates that only change a lockfile
   (transitive dependencies) are missed. Renovate range updates (`^1.2.3 → ^1.2.4`) use the
   range's lower bound, which may not be the installed version.
