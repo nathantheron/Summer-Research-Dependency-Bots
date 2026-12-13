@@ -1,5 +1,6 @@
 # Collected data and API cache (large, and re-creatable)
 data/
+data-*/
 
 # Secrets
 .env

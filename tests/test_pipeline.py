@@ -41,8 +41,16 @@ def test_bots():
 
 
 def test_window_edges():
-    assert K.in_window("2025-01-01T00:00:00Z") and K.in_window("2026-11-30T23:59:59Z")
-    assert not K.in_window("2024-12-31T23:59:59Z") and not K.in_window("2026-12-01T00:00:00Z")
+    assert K.in_window("2024-01-01T00:00:00Z") and K.in_window("2026-11-30T23:59:59Z")
+    assert not K.in_window("2023-12-31T23:59:59Z") and not K.in_window("2026-12-01T00:00:00Z")
+
+
+def test_activity_weeks_are_152_full_weeks():
+    w = K.activity_weeks()
+    assert len(w) == 152
+    assert w[0] == ("2024-01-01T00:00:00Z", "2024-01-07T23:59:59Z")
+    assert w[-1] == ("2026-11-23T00:00:00Z", "2026-11-29T23:59:59Z")     # 2026-11-30 left out
+    assert all(a[1] < b[0] for a, b in zip(w, w[1:]))                      # no overlap, no gap
 
 
 def test_share_sums_js_and_ts():
@@ -66,7 +74,7 @@ def test_segments():
 
 def test_months():
     m = stage1.expected_months()
-    assert len(m) == 23 and m[0] == "202501" and m[-1] == "202611"
+    assert len(m) == 35 and m[0] == "202401" and m[-1] == "202611"
 
 
 class BQ:
@@ -119,22 +127,97 @@ def test_stage2_rename_and_reused_name(db):
     assert got == {1: ("done", "a/ok"), 2: ("done", "z/new"), 3: ("gone", None)}
 
 
-def test_stage3_202(db):
+def weekly_graphql(counts, fail_over=None, missing=False, empty=False):
+    """Fake GitHub GraphQL for Stage 3: counts[i] commits in week i of the window. Queries
+    asking for more than fail_over weeks fail as a whole (as a timeout would)."""
+    starts = {s: i for i, (s, _) in enumerate(K.activity_weeks())}
+    asked = []
+    def graphql(q, v):
+        import re
+        fields = re.findall(r'(w\d+): history\(since: "([^"]+)"', q)
+        asked.append(len(fields))
+        if fail_over and len(fields) > fail_over:
+            raise GraphQLError("timeout")
+        if missing:
+            return {"node": None}, {"node": "NOT_FOUND"}
+        if empty:
+            return {"node": {"defaultBranchRef": None}}, {}
+        return {"node": {"defaultBranchRef": {"target": {
+            a: {"totalCount": counts[starts[since]]} for a, since in fields}}}}, {}
+    return graphql, asked
+
+
+def test_stage3_weekly_commits_over_window(db):
     with db:
-        db.execute("insert into repos(repo_id,name,verdict) values(1,'a/b','pass')")
-    rs = [R(202, {}), R(200, [{"total": 1}] * 26 + [{"total": 0}] * 25 + [{"total": 5}])]
+        db.execute("insert into repos(repo_id,name,node_id,verdict) values(1,'a/b','N1','pass')")
+    rs = [R(202, {}), R(200, [{"total": 0}] * 52)]                       # last 52 weeks: quiet
     link = {"Link": '<https://api.github.com/x?per_page=1&page=2>; rel="next", '
                     '<https://api.github.com/x?per_page=1&page=345>; rel="last"'}
     rest = lambda p, **k: R(200, [{}], link) if p.endswith("/commits") else rs.pop(0)
-    stage3.run(db, types.SimpleNamespace(rest=rest, pause=lambda s: None))
-    assert tuple(db.execute("select status, median, total_commits from commits").fetchone()) == ("ok", 1, 345)
+    graphql, asked = weekly_graphql([1] * 76 + [0] * 75 + [5])
+    stage3.run(db, types.SimpleNamespace(rest=rest, graphql=graphql, pause=lambda s: None))
+    row = db.execute("select * from commits").fetchone()
+    assert (row["window_status"], row["window_median"], row["total_commits"]) == ("ok", 1, 345)
+    assert len(json.loads(row["window_weeks"])) == 152 and asked == [52, 52, 48]
+    assert (row["status"], row["median"]) == ("ok", 0)                  # kept, not a criterion
+    stage3.run(db, types.SimpleNamespace(rest=rest, graphql=graphql, pause=lambda s: None))
+    assert asked == [52, 52, 48]                                         # not asked again
+
+
+def test_stage3_weekly_query_split_on_failure():
+    graphql, asked = weekly_graphql(list(range(152)), fail_over=13)
+    status, counts = stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks())
+    assert status == "ok" and counts == list(range(152))
+    graphql, _ = weekly_graphql([0] * 152, fail_over=1)                  # fails at every size
+    assert stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks()) == ("pending", None)
+    graphql, _ = weekly_graphql([], missing=True)
+    assert stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks()) == ("gone", None)
+    graphql, _ = weekly_graphql([], empty=True)
+    assert stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks()) == ("no_data", None)
+
+
+def test_final_repos_use_window_median_not_last_52_weeks(db):
+    with db:
+        db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
+                   "values(1,'N','a/b','pass','done','python',.97,'{}')")
+        db.execute("insert into commits(repo_id,status,median,window_status,window_median,total_commits) "
+                   "values(1,'ok',3,'ok',0.5,500)")
+        db.execute("insert into scans values(1,'ok','')")
+        for n in range(1, 11):
+            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem) values(1,?,'dependabot','python')", (n,))
+    assert list(stage4.final_repos(db)) == []
+    with db:
+        db.execute("update commits set window_median=1, median=0")
+    [f] = stage4.final_repos(db)
+    assert (f["median_weekly_commits"], f["median_weekly_commits_last_52w"]) == (1, 0)
+
+
+def test_state_db_keeps_one_window(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "DATA", tmp_path)
+    db = D.connect()
+    D.check_window(db)                                                   # new: records it
+    assert D.get_meta(db, "window") == "2024-01-01T00:00:00Z..2026-12-01T00:00:00Z"
+    monkeypatch.setattr(C, "START", "2025-01-01T00:00:00Z")
+    with pytest.raises(SystemExit, match="collected for PRs opened 2024-01-01"):
+        D.check_window(db)
+
+
+def test_window_of_older_state_db_comes_from_run_records(db, monkeypatch):
+    """Databases from before meta 'window' existed: the latest run's recorded config."""
+    D.set_meta(db, "run:quick:2026-12-01T00:00:00Z", json.dumps(
+        {"config": {"START": "'2023-01-01T00:00:00Z'", "END_EXCLUSIVE": "'2026-12-01T00:00:00Z'"}}))
+    D.set_meta(db, "run:security:2026-12-12T00:00:00Z", json.dumps(
+        {"config": {"START": "'2025-01-01T00:00:00Z'", "END_EXCLUSIVE": "'2026-12-01T00:00:00Z'"}}))
+    with pytest.raises(SystemExit, match="2025-01-01T00:00:00Z..2026-12-01"):
+        D.check_window(db)
+    assert D.get_meta(db, "window") is None                              # nothing written
 
 
 def test_stage4_to_6(db):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','python',.97,'{}')")
-        db.execute("insert into commits values(1,'ok',1,'[]','',500)")
+        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,500)")
     def pr(n, state="MERGED", created="2026-01-01T00:00:00Z", login="dependabot"):
         return dict(id="P%d" % n, number=n, title="t", state=state, createdAt=created,
                     mergedAt=created if state == "MERGED" else None,
@@ -143,9 +226,9 @@ def test_stage4_to_6(db):
                     labels={"nodes": [{"name": "dependencies"}]},
                     author={"__typename": "Bot", "login": login})
     # Newest first. Open and closed-unmerged PRs count; a PR opened before the window
-    # (created 2024-12-31, merged in 2025) does not, and paging stops there.
+    # (created 2023-12-31, merged in 2024) does not, and paging stops there.
     pages = {None: [pr(1), pr(2, "OPEN"), pr(3, "CLOSED")] + [pr(n) for n in range(4, 8)],
-             "2": [pr(n) for n in range(8, 13)] + [pr(13, created="2024-12-31T23:00:00Z")]}
+             "2": [pr(n) for n in range(8, 13)] + [pr(13, created="2023-12-31T23:00:00Z")]}
     class GH:
         def graphql(s, q, v):
             if "pullRequests" in q:
@@ -215,6 +298,10 @@ class QuickGH:
             return R(200, [{}], {"Link": '<https://api.github.com/x?per_page=1&page=150>; rel="last"'})
         return R(200, [{"total": 2}] * 52)
     def graphql(s, q, v):
+        if "history(" in q:
+            n = q.count("history(")
+            return {"node": {"defaultBranchRef": {"target": {
+                "w%d" % i: {"totalCount": 2} for i in range(n)}}}}, {}
         if "isFork" in q:
             if s.left is not None:
                 if s.left == 0: raise Deadline()
@@ -303,7 +390,7 @@ def test_security_step(db):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','js',.97,'{}')")
-        db.execute("insert into commits values(1,'ok',1,'[]','',500)")
+        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,500)")
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):     # 10 js PRs, so the repo passes criterion 5
             real = n == 1
@@ -337,7 +424,7 @@ def test_security_interrupt_still_writes_csvs(db, capsys):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','js',.97,'{}')")
-        db.execute("insert into commits values(1,'ok',1,'[]','',500)")
+        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,500)")
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):
             db.execute("insert into bot_prs values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -486,7 +573,7 @@ def test_final_repos_need_100_commits(db):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','python',.97,'{}')")
-        db.execute("insert into commits values(1,'ok',1,'[]','',99)")
+        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,99)")
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):
             db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem) values(1,?,'dependabot','python')", (n,))

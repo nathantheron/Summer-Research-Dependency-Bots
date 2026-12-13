@@ -1,4 +1,5 @@
 """SQLite state: every stage is resumable and records what it could not resolve."""
+import json
 import sqlite3
 from datetime import datetime, timezone
 
@@ -16,7 +17,9 @@ CREATE TABLE IF NOT EXISTS repos(
   stars INT, primary_language TEXT, languages TEXT, total_bytes INT,
   description TEXT, ecosystem TEXT, language_share REAL, verdict TEXT,
   collected_at TEXT, created_at TEXT, last_commit_at TEXT);
--- status: pending | ok | no_data | gone
+-- Stage 3. status / median / weeks: GitHub's last-52-weeks statistics at collection time
+-- (kept for reference, not a criterion). window_*: weekly counts over the study window
+-- (classify.activity_weeks), the activity criterion. Both statuses: pending | ok | no_data | gone
 CREATE TABLE IF NOT EXISTS commits(
   repo_id INTEGER PRIMARY KEY, status TEXT, median REAL, weeks TEXT, collected_at TEXT,
   total_commits INT);
@@ -61,11 +64,14 @@ def migrate(db):
 
 
 ADDED_COLUMNS = (("repos", "created_at", "TEXT"), ("repos", "last_commit_at", "TEXT"),
-                 ("commits", "total_commits", "INT"))
+                 ("commits", "total_commits", "INT"),
+                 ("commits", "window_status", "TEXT"), ("commits", "window_median", "REAL"),
+                 ("commits", "window_weeks", "TEXT"), ("commits", "window_collected_at", "TEXT"))
 
 
 def add_columns(db):
-    """Columns added after the first runs (criteria: created, last commit, total commits)."""
+    """Columns added after the first runs (criteria: created, last commit, total commits,
+    activity over the study window)."""
     for table, col, typ in ADDED_COLUMNS:
         if col not in [r[1] for r in db.execute("PRAGMA table_info(%s)" % table)]:
             db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, typ))
@@ -88,6 +94,41 @@ def connect(path=None):
     db.executescript(SCHEMA)
     add_columns(db)
     return db
+
+
+def window():
+    return "%s..%s" % (C.START, C.END_EXCLUSIVE)
+
+
+def recorded_window(db):
+    """The window a state.db was collected for: meta 'window', else (databases from before it
+    was recorded) START..END_EXCLUSIVE of the latest run recorded in meta; None if unknown."""
+    stored = get_meta(db, "window")
+    if stored:
+        return stored
+    latest = None
+    for key, value in db.execute("SELECT key, value FROM meta WHERE key LIKE 'run:%'"):
+        when = key.split(":", 2)[-1]
+        config = json.loads(value).get("config", {})
+        if "START" in config and "END_EXCLUSIVE" in config and (latest is None or when > latest[0]):
+            latest = (when, "%s..%s" % (config["START"].strip("'\""),
+                                        config["END_EXCLUSIVE"].strip("'\"")))
+    return latest[1] if latest else None
+
+
+def check_window(db):
+    """A state.db holds PRs of one window only: refuse to run on one collected for another
+    (its repos would keep their old PRs and counts while new repos got the new window)."""
+    stored = recorded_window(db)
+    if stored is None:
+        set_meta(db, "window", window())
+    elif stored != window():
+        raise SystemExit(
+            "%s was collected for PRs opened %s, but config.py now says %s.\n"
+            "Use the data folder made for this window (config.DATA_FOLDER, or PIPELINE_DATA=<folder>), "
+            "or check out the commit that collected it." % (C.DATA / "state.db", stored, window()))
+    elif get_meta(db, "window") is None:
+        set_meta(db, "window", stored)
 
 
 def now():

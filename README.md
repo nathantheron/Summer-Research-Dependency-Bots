@@ -9,9 +9,9 @@ One pipeline (`pipeline/`), then the analysis (`analysis/`):
 
 | Step | Command | What it does | Tools |
 |---|---|---|---|
-| Stage 1 | `stage1` | Every repo with a PR by `dependabot[bot]` / `renovate[bot]`, Jan 2025 – Nov 2026 | GH Archive on BigQuery |
+| Stage 1 | `stage1` | Every repo with a PR by `dependabot[bot]` / `renovate[bot]`, Jan 2024 – Nov 2026 | GH Archive on BigQuery |
 | Stage 2 | `stage2` | Not a fork, not archived, ≥ 10 stars, created before 2024-01-01, last commit on the default branch on/after 2026-06-01, JS/TS or Python ≥ 90% of code | GitHub GraphQL |
-| Stage 3 | `stage3` | Median ≥ 1 commit per week, ≥ 100 commits on the default branch | GitHub REST |
+| Stage 3 | `stage3` | Median ≥ 1 commit per week over the window (152 full weeks, 2024-01-01 – 2026-11-29), ≥ 100 commits on the default branch | GitHub GraphQL + REST |
 | Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 10 bot PRs → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
 | Stage 5 | `stage5` | Recall check: how many independently sampled bot repos Stage 1 found | GitHub search |
 | Stage 6 | `stage6` | Random sample of final repos for manual checking | – |
@@ -25,7 +25,21 @@ python analysis/time_to_close.py          # or open analysis/time_to_close.ipynb
 ```
 
 **PR definition (used everywhere):** a bot PR counts if it was **opened** between
-2025-01-01 and 2026-11-30 (UTC), in **any state**: open, closed without merging, or merged.
+2024-01-01 and 2026-11-30 (UTC), in **any state**: open, closed without merging, or merged.
+
+**Activity (Stage 3):** the median number of commits per week on the default branch, over the
+152 full weeks from Monday 2024-01-01 to Sunday 2026-11-29 (the window's last day, 2026-11-30,
+is not a week of its own), must be at least 1. Weekly counts come from GraphQL
+(`history(since:, until:) { totalCount }`, 1-2 queries per repo). GitHub's own last-52-weeks
+statistics are still stored (`median_weekly_commits_last_52w`) for reference, not as a criterion.
+
+**Data folders:** each study window has its own folder. `data-2024-2026/` (the default, set by
+`DATA_FOLDER` in `pipeline/config.py`) holds this window; `data/` holds the earlier
+2025-01-01 – 2026-11-30 collection. A `state.db` remembers its window and the pipeline refuses to
+run on one collected for another window. To look at another folder, e.g.
+`PIPELINE_DATA=data python -m pipeline status`. To work on the 2025–2026 collection, check out
+the commit that collected it. The advisory snapshot (`data/advisory-database/`) is shared by all
+folders.
 
 ## Setup
 
@@ -70,7 +84,7 @@ and refreshes the security results every hour until both groups are full:
         python -m pipeline security || exit 1; [ $code -eq 75 ] || break; done'
 
 ### Snapshots (name a set of results)
-    python -m pipeline snapshot 25x25    # copies the newest three CSVs to data/snapshots/25x25/
+    python -m pipeline snapshot 25x25    # copies the newest three CSVs to <data folder>/snapshots/25x25/
 
 Runs no longer overwrite each other (see Outputs), so a snapshot only gives a result set a name.
 Set `SNAPSHOT = "25x25"` in the notebook to read it.
@@ -95,23 +109,23 @@ updated automatically. Its commit is printed and stored with each run (`meta`,
 `security:<time>`) — cite it in the paper. To move to a newer snapshot:
 `git -C data/advisory-database pull`, then rerun `security`.
 
-State is kept in `data/state.db`; every stage can be interrupted and rerun. If you change a
+State is kept in `<data folder>/state.db`; every stage can be interrupted and rerun. If you change a
 criterion in `config.py`, the next `quick` or `stage2` run re-applies it to repos already looked
 up (`criteria recheck: ...`). Runs,
 parameters and the BigQuery job are logged in its `meta` table. Study parameters are in
-`pipeline/config.py`. GitHub data changes over time, so archive `data/state.db` with the paper.
+`pipeline/config.py`. GitHub data changes over time, so archive `state.db` with the paper.
 
-## Outputs (`data/`, git-ignored; timestamps UTC)
+## Outputs (`data-2024-2026/`, or the folder in `PIPELINE_DATA`; git-ignored; timestamps UTC)
 
 Every command that writes CSVs (`quick`, `stage4`, `stage5`, `stage6`, `security`) writes them
-to a new folder, `data/runs/<UTC time>_<command>/`, with `run.json` (command and arguments) and
-`run.log` (everything it printed). No run overwrites another run's files. `data/state.db` is
+to a new folder, `runs/<UTC time>_<command>/` in the data folder, with `run.json` (command and
+arguments) and `run.log` (everything it printed). No run overwrites another run's files. `state.db` is
 shared by all runs (it is the cache and the resume point). The notebook reads the newest
 `*_security` folder unless you set `RUN`.
 
 | File | Contents |
 |---|---|
-| `final_repos.csv` | Selected repos: bot label (`dependabot_only` / `renovate_only` / `both`), language, stars, commits, bot PR counts by ecosystem |
+| `final_repos.csv` | Selected repos: bot label (`dependabot_only` / `renovate_only` / `both`), language, stars, median weekly commits over the window (`median_weekly_commits`) and over GitHub's last 52 weeks (`median_weekly_commits_last_52w`, reference only), bot PR counts by ecosystem |
 | `bot_prs.csv` | One row per bot PR of a final repo: state, dates, URL, title, branches, labels, `ecosystem` (js / python / mixed / other; exclude `other`), changed files; after the security step also `is_security_pr`, parsed updates, bot security marker, CVE/GHSA IDs in the body |
 | `security_pairs.csv` | One row per (PR, advisory) pair: package, versions, GHSA/CVE ID, severity, advisory dates, `counted` |
 | `dependabot_segments.csv` | Dependabot branch segment × file-based class |

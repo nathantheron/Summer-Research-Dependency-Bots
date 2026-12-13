@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import statistics
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 
 from . import config as C
@@ -90,6 +90,20 @@ def check_repo(is_fork, is_archived, stars, eco, share, created_at=None, last_co
 
 def median_commits(weeks):
     return statistics.median(weeks)
+
+
+def activity_weeks(start=None, end_exclusive=None):
+    """(since, until) of each full 7-day week from START that ends before END_EXCLUSIVE,
+    as UTC strings; until is the week's last second (GitHub's history filter includes it).
+    2024-01-01 .. 2026-12-01 gives 152 weeks, the last ending 2026-11-29T23:59:59Z."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    t = datetime.strptime(start or C.START, fmt)
+    end = datetime.strptime(end_exclusive or C.END_EXCLUSIVE, fmt)
+    weeks = []
+    while t + timedelta(days=7) <= end:
+        weeks.append((t.strftime(fmt), (t + timedelta(days=7, seconds=-1)).strftime(fmt)))
+        t += timedelta(days=7)
+    return weeks
 
 
 def criterion5(prs):
