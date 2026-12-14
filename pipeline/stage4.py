@@ -2,15 +2,17 @@
 
 What this stage does
 --------------------
-For every repo that has passed everything so far (Stage 2's verdict, plus Stage 3's activity
-thresholds, see PASSES below), it:
+For every repo that has passed everything so far (Stage 2's verdict, plus Stage 3's normal
+commits, total commits and human contributors, see PASSES below), it:
 
 1. Lists all pull requests opened during the study window and keeps those opened by
    Dependabot or Renovate, whatever happened to them afterwards (open, closed or merged).
 2. Gets the list of files each bot PR changed, and classifies the PR by the dependency
    files it touched: 'js' (package.json, lock files, ...), 'python' (requirements*.txt,
    pyproject.toml, ...), 'mixed' (both), or 'other' (neither). See classify.classify_pr.
-3. Applies criterion 5: a repo needs at least MIN_BOT_PRS js/python/mixed PRs from a bot.
+3. Applies criterion 5: a repo needs at least MIN_BOT_PRS *merged* PRs from one bot, of
+   any kind (open and closed-unmerged PRs are still downloaded and exported, but do not
+   count). The file classes are kept for analysis, not as a criterion.
    The repo is labelled 'dependabot_only', 'renovate_only' or 'both' (classify.criterion5).
 4. Writes the CSV outputs (see `export`).
 
@@ -34,6 +36,8 @@ from .classify import bot_of, classify_pr, criterion5, dependabot_segment, in_wi
 from .db import now
 from .github import GraphQLError, pmap
 from .sampling import annotate
+from .stage3 import CONTRIBUTORS_TODO, WEEKS_TODO
+from . import contributors as K_contrib
 
 # GraphQL query: one page of a repo's pull requests, newest first. `cursor` says where the
 # previous page ended (None for the first page); `n` is the page size.
@@ -169,10 +173,12 @@ def scan(gh, repo):
     the caller does (see github.pmap for why)."""
     try:
         found = bot_prs(gh, repo["node_id"])
-        per_bot = Counter(b for b, _ in found)            # e.g. {'dependabot': 37}
+        # Merged PRs per bot, e.g. {'dependabot': 37}
+        merged = Counter(b for b, p in found if p["state"] == "MERGED")
         files = {}
-        # Fewer than 10 PRs from each bot cannot meet criterion 5: skip the file requests.
-        if per_bot and max(per_bot.values()) >= C.MIN_BOT_PRS:
+        # Fewer than MIN_BOT_PRS merged PRs from each bot cannot meet criterion 5: skip the
+        # file requests. Otherwise files are fetched for all the repo's bot PRs, any state.
+        if merged and max(merged.values()) >= C.MIN_BOT_PRS:
             files = files_for(gh, repo["name"], [p for _, p in found])
         return repo, found, files, None
     except Skip as e:
@@ -205,9 +211,12 @@ def store(db, repo, found, files):
 
 
 # SQL condition for "passed every criterion before criterion 5": Stage 2's checks, then
-# Stage 3's median weekly commits and total commits.
-PASSES = ("r.verdict='pass' AND c.window_median >= %d AND c.total_commits >= %d"
-          % (C.MIN_MEDIAN_WEEKLY_COMMITS, C.MIN_TOTAL_COMMITS))
+# Stage 3's median weekly normal commits, total commits, and human contributors: here only
+# "could pass" (humans + identities awaiting manual review > 2); final_repos applies the
+# manual decisions (contributors.verdict).
+PASSES = ("r.verdict='pass' AND c.window_human_median >= %d AND c.total_commits >= %d "
+          "AND c.contributors_status='ok' AND c.human_contributors + COALESCE(c.review_contributors, 0) >= %d"
+          % (C.MIN_MEDIAN_WEEKLY_COMMITS, C.MIN_TOTAL_COMMITS, C.MIN_HUMAN_CONTRIBUTORS))
 # SQL fragment selecting the repos still to scan: they pass, and have no successful scan.
 TODO = ("FROM repos r JOIN commits c USING(repo_id) LEFT JOIN scans s USING(repo_id) "
         "WHERE " + PASSES + " AND COALESCE(s.status,'') != 'ok'")
@@ -217,12 +226,13 @@ def unfinished(db):
     """Repos whose outcome is still open after stages 2-4.
 
     Adds up: repos Stage 2 has not looked up yet; repos without weekly commit counts; repos
-    without a total commit count; and repos Stage 4 still has to scan. Zero means the
-    collection is complete."""
+    without a total commit count or human contributor count; and repos Stage 4 still has to
+    scan. Zero means the collection is complete."""
     return sum(db.execute(q).fetchone()[0] for q in (
         "SELECT COUNT(*) FROM repos WHERE status IN ('pending','needs_id')",
         "SELECT COUNT(*) FROM repos r LEFT JOIN commits c USING(repo_id) "
-        "WHERE r.verdict='pass' AND COALESCE(c.window_status,'pending')='pending'",
+        "WHERE r.verdict='pass' AND " + WEEKS_TODO,
+        "SELECT COUNT(*) FROM repos r JOIN commits c USING(repo_id) WHERE " + CONTRIBUTORS_TODO,
         "SELECT COUNT(*) FROM repos r JOIN commits c USING(repo_id) "
         "WHERE r.verdict='pass' AND c.total_commits IS NULL",
         "SELECT COUNT(*) " + TODO))
@@ -254,11 +264,13 @@ def run(db, gh):
 # Columns of each CSV output, in order.
 FINAL = ["repo_id", "name", "bot", "ecosystem", "language_share", "primary_language",
          "top5_languages", "stars",
-         # criterion 4, over the study window; and GitHub's last 52 weeks (reference only)
-         "median_weekly_commits", "median_weekly_commits_last_52w",
-         # number of the repo's PRs from each bot in each file-based class (criterion 5)
-         "dependabot_js", "dependabot_python", "dependabot_mixed", "renovate_js",
-         "renovate_python", "renovate_mixed", "description", "collected_at",
+         # activity criterion (normal = non-bot commits), over the study window; all commits
+         # and GitHub's last 52 weeks are for reference only
+         "median_weekly_normal_commits", "median_weekly_commits", "median_weekly_commits_last_52w",
+         "total_commits", "human_contributors",
+         # merged PRs from each bot (criterion 5), and those touching Python dependency files
+         "dependabot_merged", "dependabot_merged_python", "renovate_merged",
+         "renovate_merged_python", "description", "collected_at",
          # quick --per-bot only: in the bot's random sample, and position in its order
          "in_sample", "sample_position"]
 PRS = ["repo_id", "repo", "pr_number", "bot", "state", "created_at", "merged_at",
@@ -275,28 +287,76 @@ PAIRS = ["repo", "pr_number", "bot", "state", "created_at", "url", "ecosystem", 
          "published_before_pr", "counted", "advisory_id_in_body"]
 
 
-def final_repos(db):
+def final_repos(db, decisions=None, waiting=None):
     """Yield one row (a dict with FINAL's columns) for each repo that meets every criterion:
-    it passes PASSES, was scanned successfully, and meets criterion 5."""
-    for r in db.execute("SELECT r.*, c.median, c.window_median FROM repos r "
+    it passes PASSES, was scanned successfully, meets criterion 5, and has more than 2 human
+    contributors after the manual decisions (DATA/contributor_decisions.csv).
+    waiting: optional list; repos that meet everything but still need a manual decision on a
+    contributor name are appended to it as (repo name, [identities])."""
+    decisions = K_contrib.load_decisions() if decisions is None else decisions
+    for r in db.execute("SELECT r.*, c.median, c.window_median, c.window_human_median, "
+                        "c.total_commits, c.human_contributors, c.contributors_status FROM repos r "
                         "JOIN commits c USING(repo_id) "
                         "JOIN scans s USING(repo_id) WHERE s.status='ok' AND " + PASSES +
                         " ORDER BY r.repo_id"):
         # label: 'dependabot_only' / 'renovate_only' / 'both', or None if criterion 5 fails.
-        # n: {bot: {'js': count, 'python': count, 'mixed': count}}
+        # n: {bot: {'merged': count, 'merged_python': count}}
         label, n = criterion5(db.execute(
-            "SELECT bot, ecosystem FROM bot_prs WHERE repo_id=?", (r["repo_id"],)))
-        if label:
+            "SELECT bot, ecosystem, state FROM bot_prs WHERE repo_id=?", (r["repo_id"],)))
+        if not label:
+            continue
+        ids = K_contrib.identities_of(db, r["repo_id"])
+        outcome, humans, _ = K_contrib.verdict(ids, decisions)
+        if outcome == "review" and waiting is not None:
+            waiting.append((r["name"], ids))
+        if outcome == "pass":
             row = {"repo_id": r["repo_id"], "name": r["name"], "bot": label,
                    "ecosystem": r["ecosystem"], "language_share": round(r["language_share"], 4),
                    "primary_language": r["primary_language"], "top5_languages": r["languages"],
-                   "stars": r["stars"], "median_weekly_commits": r["window_median"],
+                   "stars": r["stars"],
+                   "median_weekly_normal_commits": r["window_human_median"],
+                   "median_weekly_commits": r["window_median"],
+                   "total_commits": r["total_commits"],
+                   "human_contributors": humans,
                    "median_weekly_commits_last_52w": r["median"],
                    "description": r["description"], "collected_at": r["collected_at"]}
-            for b in n:                          # adds dependabot_js, renovate_python, ...
+            for b in n:                          # adds dependabot_merged, ...
                 for e, v in n[b].items():
                     row["%s_%s" % (b, e)] = v
             yield row
+
+
+REVIEW = ["name", "decision", "emails", "logins", "n_commits", "repos", "decides_repos"]
+
+
+def review_rows(db, waiting):
+    """Names matching the bot/auto pattern without a decision yet, in repos that meet every
+    other criterion. decides_repos: of those, repos whose outcome waits on the check.
+    Fill in decision (bot / human) and copy the rows into DATA/contributor_decisions.csv."""
+    decisions = K_contrib.load_decisions()
+    names = {}
+    waiting_names = {r for r, _ in waiting}
+
+    def add(repo, ident):
+        for n in K_contrib.flagged_names(ident):
+            if K_contrib.norm_name(n) in decisions:
+                continue
+            e = names.setdefault(K_contrib.norm_name(n), {
+                "name": n, "decision": "", "emails": set(), "logins": set(), "n_commits": 0,
+                "repos": set(), "decides_repos": set()})
+            e["emails"].update(ident["emails"]); e["logins"].update(ident["logins"])
+            e["n_commits"] += ident["n_commits"]; e["repos"].add(repo)
+            if repo in waiting_names:
+                e["decides_repos"].add(repo)
+
+    for repo, ids in waiting:
+        for i in ids:
+            if i["rule"] == "name_pattern":
+                add(repo, i)
+    out = []
+    for e in sorted(names.values(), key=lambda e: (-len(e["decides_repos"]), e["name"].lower())):
+        out.append({k: ";".join(sorted(v)) if isinstance(v, set) else v for k, v in e.items()})
+    return out
 
 
 def out_dir():
@@ -328,8 +388,11 @@ def export(db):
     """Write the four CSV outputs from the database, and print a short summary."""
     # final_repos.csv: one row per repo meeting every criterion. annotate adds the sampling
     # columns when the quick --per-bot mode is in use.
-    final = annotate(db, list(final_repos(db)))
+    waiting = []
+    final = annotate(db, list(final_repos(db, waiting=waiting)))
     write("final_repos.csv", FINAL, final)
+    review = review_rows(db, waiting)
+    write("contributors_to_review.csv", REVIEW, review)
     # bot_prs.csv: the bot PRs of the final repos, joined with the security step's results
     # (sec = the PRS columns from is_security_pr onwards; empty if that step has not run).
     sec = PRS[PRS.index("is_security_pr"):]
@@ -354,6 +417,10 @@ def export(db):
         "AND ecosystem IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2")]
     write("dependabot_segments.csv", ["segment", "ecosystem", "n_prs"], cross)
     print("Final repos: %d" % len(final))
+    if waiting:
+        print("Repos waiting for a manual contributor check: %d (%d names in "
+              "contributors_to_review.csv; copy decided rows into %s)"
+              % (len(waiting), len(review), C.DATA / K_contrib.DECISIONS))
     print("Dependabot branch segment x file-based class:")
     for c in cross:
         print("  %-28s %-7s %d" % (c["segment"], c["ecosystem"], c["n_prs"]))

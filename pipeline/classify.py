@@ -67,8 +67,9 @@ def utc(ts):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def check_repo(is_fork, is_archived, stars, eco, share, created_at=None, last_commit_at=None):
-    """First failed criterion among 1-3, the dates and language focus, or 'pass'.
+def check_repo(is_fork, is_archived, stars, eco, created_at=None, last_commit_at=None):
+    """First failed Stage 2 criterion, or 'pass'. eco: 'python' if GitHub's primary language
+    is Python, else None (language_share is stored for reference, not checked).
     created_at / last_commit_at: UTC strings; None = not looked up yet (not checked;
     stage2.recheck looks such repos up again); '' = GitHub has none (empty repo), which fails."""
     if is_fork:
@@ -83,8 +84,6 @@ def check_repo(is_fork, is_archived, stars, eco, share, created_at=None, last_co
         return "last_commit"
     if eco is None:
         return "primary_language"
-    if share < C.MIN_LANGUAGE_SHARE:
-        return "language_share"
     return "pass"
 
 
@@ -107,12 +106,15 @@ def activity_weeks(start=None, end_exclusive=None):
 
 
 def criterion5(prs):
-    """prs: iterable of (bot, ecosystem). Returns label and per-bot counts."""
-    counts = {b: {"js": 0, "python": 0, "mixed": 0} for b in C.BOTS}
-    for bot, eco in prs:
-        if eco in counts[bot]:
-            counts[bot][eco] += 1
-    ok = [b for b in C.BOTS if sum(counts[b].values()) >= C.MIN_BOT_PRS]
+    """prs: iterable of (bot, ecosystem, state). A bot needs at least MIN_BOT_PRS merged PRs,
+    of any kind (open and closed-unmerged PRs do not count). Returns the label and, per bot,
+    {'merged': all merged PRs, 'merged_python': those touching Python dependency files}."""
+    counts = {b: {"merged": 0, "merged_python": 0} for b in C.BOTS}
+    for bot, eco, state in prs:
+        if state == "MERGED":
+            counts[bot]["merged"] += 1
+            counts[bot]["merged_python"] += eco in ("python", "mixed")
+    ok = [b for b in C.BOTS if counts[b]["merged"] >= C.MIN_BOT_PRS]
     label = None if not ok else "both" if len(ok) == 2 else ok[0] + "_only"
     return label, counts
 

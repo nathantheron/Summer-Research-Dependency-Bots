@@ -1,4 +1,4 @@
-"""Stage 2: repository metadata in GraphQL batches; criteria 1-3, dates, language focus.
+"""Stage 2: repository metadata in GraphQL batches; criteria 1-3, dates, primary language.
 
 What this stage does
 --------------------
@@ -6,7 +6,7 @@ For every candidate repo from Stage 1, it asks GitHub for the repo's details (fo
 stars, languages, creation date, date of the newest commit) and checks them against the
 criteria in config.py (via classify.check_repo). The result is a *verdict* for each repo:
 'pass', or the name of the first criterion it failed ('fork', 'archived', 'stars', 'created',
-'last_commit', 'primary_language', 'language_share').
+'last_commit', 'primary_language').
 
 Input:  the `candidates` table (Stage 1).
 Output: the `repos` table, one row per repo id, with its details and verdict.
@@ -99,15 +99,14 @@ def store(db, repo_id, n):
     langs = {e["node"]["name"]: e["size"] for e in n["languages"]["edges"]}   # {lang: bytes}
     total = n["languages"]["totalSize"]
     primary = (n["primaryLanguage"] or {}).get("name")
-    # eco: 'js' or 'python' (from the primary language), or None.
-    # share: fraction of all code bytes written in that ecosystem's languages.
+    # eco: 'python' if the primary language is Python, else None.
+    # share: fraction of all code bytes in Python (stored for reference, not a criterion).
     eco, share = language_share(primary, langs, total)
     created = utc(n["createdAt"])
     # Newest commit date. The chain of `or {}` copes with repos that have no default branch.
     head = ((n.get("defaultBranchRef") or {}).get("target") or {}).get("committedDate")
     last = utc(head) or ""                       # "" = no commits: fails the last-commit check
-    verdict = check_repo(n["isFork"], n["isArchived"], n["stargazerCount"], eco, share,
-                         created, last)
+    verdict = check_repo(n["isFork"], n["isArchived"], n["stargazerCount"], eco, created, last)
     db.execute("UPDATE repos SET status='done', node_id=?, name=?, is_fork=?, is_archived=?, "
                "stars=?, primary_language=?, languages=?, total_bytes=?, description=?, "
                "ecosystem=?, language_share=?, verdict=?, collected_at=?, created_at=?, "
@@ -129,7 +128,7 @@ def recheck(db):
         for r in rows:
             eco, share = language_share(r["primary_language"], json.loads(r["languages"] or "{}"),
                                         r["total_bytes"])
-            verdict = check_repo(r["is_fork"], r["is_archived"], r["stars"], eco, share,
+            verdict = check_repo(r["is_fork"], r["is_archived"], r["stars"], eco,
                                  r["created_at"], r["last_commit_at"])
             if verdict == "pass" and r["created_at"] is None:
                 # No creation date stored: this repo was looked up by an older version of the

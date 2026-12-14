@@ -25,16 +25,22 @@ def status(db):
             ("SELECT verdict, COUNT(*) FROM repos WHERE status='done' GROUP BY 1", "Stage 2 verdicts"),
             ("SELECT COALESCE(window_status,'pending'), COUNT(*) FROM commits GROUP BY 1",
              "Stage 3 weekly commits over the window"),
+            ("SELECT COALESCE(contributors_status,'pending'), COUNT(*) FROM commits GROUP BY 1",
+             "Stage 3 human contributors"),
             ("SELECT status, COUNT(*) FROM commits GROUP BY 1",
              "Stage 3 last-52-weeks stats (reference)"),
             ("SELECT status, COUNT(*) FROM scans GROUP BY 1", "Stage 4 scans")):
         print(title + ":", dict(tuple(r) for r in db.execute(sql)))
-    print("Passing repos by language share >=90%% / >=95%%: %d / %d" % tuple(
-        q("SELECT COUNT(*) FROM repos WHERE verdict='pass' AND language_share >= ?", s)
-        for s in (0.90, 0.95)))
-    print("Stage 3 passing (median weekly commits over the window >= %d): %d" % (
-        C.MIN_MEDIAN_WEEKLY_COMMITS, q("SELECT COUNT(*) FROM commits WHERE window_median >= ?",
-                                       C.MIN_MEDIAN_WEEKLY_COMMITS)))
+    print("Stage 3 median weekly normal commits >= %d: %d; total commits >= %d: %d; "
+          "human contributors >= %d (before manual review): %d" % (
+              C.MIN_MEDIAN_WEEKLY_COMMITS,
+              q("SELECT COUNT(*) FROM commits WHERE window_human_median >= ?",
+                C.MIN_MEDIAN_WEEKLY_COMMITS),
+              C.MIN_TOTAL_COMMITS,
+              q("SELECT COUNT(*) FROM commits WHERE total_commits >= ?", C.MIN_TOTAL_COMMITS),
+              C.MIN_HUMAN_CONTRIBUTORS,
+              q("SELECT COUNT(*) FROM commits WHERE human_contributors >= ?",
+                C.MIN_HUMAN_CONTRIBUTORS)))
 
 
 SNAPSHOT_FILES = ("final_repos.csv", "bot_prs.csv", "security_pairs.csv")

@@ -1,7 +1,23 @@
 # Summer-Research-Dependency-Bots
 
 Research code for studying how Dependabot and Renovate handle security vulnerabilities in
-JS/TS and Python projects.
+Python projects.
+
+## Selection criteria
+
+These are the only criteria a repo in `final_repos.csv` has to meet (all in `pipeline/config.py`):
+
+1. Not a fork, not archived
+2. At least 10 stars
+3. Created before 2024-01-01
+4. Last commit on the default branch on or after 2026-10-30 (one month before collection
+   ends, 2026-11-30)
+5. PRs opened between 2024-01-01 and 2026-11-30 (152 full weeks plus 2026-11-30)
+6. GitHub primary language: Python
+7. At least 50 merged PRs from one bot (Dependabot or Renovate), opened in the window, of any kind
+8. A median of at least 1 normal (non-bot) commit per week over the 152 weeks
+9. At least 100 commits on the default branch, all time
+10. More than 2 human contributors
 
 ## Workflow
 
@@ -10,9 +26,9 @@ One pipeline (`pipeline/`), then the analysis (`analysis/`):
 | Step | Command | What it does | Tools |
 |---|---|---|---|
 | Stage 1 | `stage1` | Every repo with a PR by `dependabot[bot]` / `renovate[bot]`, Jan 2024 – Nov 2026 | GH Archive on BigQuery |
-| Stage 2 | `stage2` | Not a fork, not archived, ≥ 10 stars, created before 2024-01-01, last commit on the default branch on/after 2026-06-01, JS/TS or Python ≥ 90% of code | GitHub GraphQL |
-| Stage 3 | `stage3` | Median ≥ 1 commit per week over the window (152 full weeks, 2024-01-01 – 2026-11-29), ≥ 100 commits on the default branch | GitHub GraphQL + REST |
-| Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 10 bot PRs → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
+| Stage 2 | `stage2` | Not a fork, not archived, ≥ 10 stars, created before 2024-01-01, last commit on the default branch on/after 2026-10-30, primary language Python | GitHub GraphQL |
+| Stage 3 | `stage3` | Median ≥ 1 normal (non-bot) commit per week over the window (152 full weeks, 2024-01-01 – 2026-11-29), ≥ 100 commits on the default branch, > 2 human contributors (git log) | GitHub GraphQL + REST, git |
+| Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 50 **merged** PRs from one bot (any kind) → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
 | Stage 5 | `stage5` | Recall check: how many independently sampled bot repos Stage 1 found | GitHub search |
 | Stage 6 | `stage6` | Random sample of final repos for manual checking | – |
 | Security | `security` | Which bot PRs fix a known vulnerability → `security_pairs.csv` and the security columns of `bot_prs.csv` | GitHub Advisory Database (local snapshot of `github/advisory-database`) |
@@ -27,11 +43,36 @@ python analysis/time_to_close.py          # or open analysis/time_to_close.ipynb
 **PR definition (used everywhere):** a bot PR counts if it was **opened** between
 2024-01-01 and 2026-11-30 (UTC), in **any state**: open, closed without merging, or merged.
 
-**Activity (Stage 3):** the median number of commits per week on the default branch, over the
-152 full weeks from Monday 2024-01-01 to Sunday 2026-11-29 (the window's last day, 2026-11-30,
-is not a week of its own), must be at least 1. Weekly counts come from GraphQL
-(`history(since:, until:) { totalCount }`, 1-2 queries per repo). GitHub's own last-52-weeks
-statistics are still stored (`median_weekly_commits_last_52w`) for reference, not as a criterion.
+**Activity (Stage 3):** the median number of *normal* commits per week on the default branch,
+over the 152 full weeks from Monday 2024-01-01 to Sunday 2026-11-29 (the window's last day,
+2026-11-30, is not a week of its own), must be at least 1. Normal = not authored by a bot:
+for each week, GraphQL gives all commits (`history(since:, until:) { totalCount }`) and the
+commits authored by the bot emails in `config.BOT_COMMIT_EMAILS` (Dependabot, Renovate, GitHub
+Actions, pre-commit.ci; `history(..., author: {emails: [...]})`), 6 queries per repo; the
+difference is the week's normal commits. The median of all commits (`median_weekly_commits`)
+and GitHub's own last-52-weeks statistics (`median_weekly_commits_last_52w`) are stored for
+reference, not as criteria.
+
+**Human contributors (Stage 3, `pipeline/contributors.py`):** a human contributor is a
+distinct commit author on the default branch between 2024-01-01 and 2026-11-30 (author date),
+from `git log`, with identities merged by email or name, that is not a bot. A repo passes with
+more than 2. Each repo is cloned bare with commits only (`--filter=tree:0 --shallow-since`,
+about a second each; no API quota), and only once it passes the two commit criteria. Bots are
+identified by:
+1. GitHub account type Bot: GitHub Apps commit as `<id>+<name>[bot]@users.noreply.github.com`;
+2. logins ending in `[bot]`, `-bot` or `_bot` (each author email's GitHub login, looked up
+   through one commit per email, plus logins in noreply addresses);
+3. known automation accounts (`KNOWN_AUTOMATION`: github-actions, mergify, codecov-io,
+   allcontributors, ...), on login or name;
+4. names matching `bot` or `auto` (case-insensitive), each verified by hand (below).
+
+**Manual check of bot/auto names:** each run writes `contributors_to_review.csv` to its run
+folder: the flagged names that still have no decision, in repos that meet every other
+criterion, the repos whose outcome waits on them first (`decides_repos`). Fill in `decision`
+with `bot` or `human` and copy the rows into `<data folder>/contributor_decisions.csv` (columns
+`name,decision`; other columns are ignored). The next run or `stage4` applies them; nothing is
+downloaded again. Until a name is decided, a repo that would pass only if it is human stays
+out of `final_repos.csv` (a repo with 3 humans anyway passes; one that cannot reach 3 fails).
 
 **Data folders:** each study window has its own folder. `data-2024-2026/` (the default, set by
 `DATA_FOLDER` in `pipeline/config.py`) holds this window; `data/` holds the earlier
@@ -125,7 +166,7 @@ shared by all runs (it is the cache and the resume point). The notebook reads th
 
 | File | Contents |
 |---|---|
-| `final_repos.csv` | Selected repos: bot label (`dependabot_only` / `renovate_only` / `both`), language, stars, median weekly commits over the window (`median_weekly_commits`) and over GitHub's last 52 weeks (`median_weekly_commits_last_52w`, reference only), bot PR counts by ecosystem |
+| `final_repos.csv` | Selected repos: bot label (`dependabot_only` / `renovate_only` / `both`), language, stars, median weekly normal commits over the window (`median_weekly_normal_commits`, the criterion), median weekly commits of any author (`median_weekly_commits`) and over GitHub's last 52 weeks (`median_weekly_commits_last_52w`), both reference only, `total_commits`, `human_contributors`, merged PRs per bot (`<bot>_merged`) and those touching Python dependency files (`<bot>_merged_python`) |
 | `bot_prs.csv` | One row per bot PR of a final repo: state, dates, URL, title, branches, labels, `ecosystem` (js / python / mixed / other; exclude `other`), changed files; after the security step also `is_security_pr`, parsed updates, bot security marker, CVE/GHSA IDs in the body |
 | `security_pairs.csv` | One row per (PR, advisory) pair: package, versions, GHSA/CVE ID, severity, advisory dates, `counted` |
 | `dependabot_segments.csv` | Dependabot branch segment × file-based class |
@@ -169,10 +210,13 @@ PRs…". The footer is undocumented, and so far it has only been checked on a sm
 - PR definition: opened in the window, any state (see above). Stage 4 originally kept merged
   PRs only, windowed by merge date, without PR text; a state.db from then keeps those rows
   as `bot_prs_merged_only` / `scans_merged_only` and Stage 4 runs again.
-- Language focus (requested): (JavaScript + TypeScript) or Python must be >= 90% of all
-  language bytes. `language_share` is stored, so 95% can be applied afterwards. Applied in Stage 2.
-- Repo `ecosystem` is js or python, from that codebase language; there is no `both`.
-- `mixed` marks PRs touching both JS and Python dependency files; they count for criterion 5.
+- Language: GitHub's primary language must be Python. The earlier JS/TS repos and the rule that
+  the language must be >= 90% of all bytes were dropped; `language_share` (Python bytes / all
+  bytes) is still stored for reference.
+- Criterion 5: 50 merged PRs from one bot, of any kind. It was 10 PRs in any state that touched
+  JS/Python dependency files. PRs are still classified (`ecosystem`: js / python / mixed / other)
+  for analysis.
+- Activity counts normal (non-bot) commits; it counted all commits. Human contributors are new.
 - `quick`: a random sample of candidates, not a census. Names GitHub reports as missing are
   not retried by id (reused names are); a check of 100 of them reports what this loses.
 - `stage2 --sample N` (off by default) limits the study to N random candidates.
@@ -180,8 +224,11 @@ PRs…". The footer is undocumented, and so far it has only been checked on a sm
 ## Limitations
 
 Repo selection:
-- Language bytes include CSS, HTML, Vue etc., so the 90% rule removes many web frontends.
-- Weekly commits include commits made by the bots themselves.
+- Normal commits exclude only the bot emails listed in `config.BOT_COMMIT_EMAILS`; commits by
+  other bots, and merge commits of bot PRs made by a person clicking "merge", still count.
+- Human contributors: merging identities by name joins different people who share a name
+  (e.g. two "John"s), and people with neither email nor name in common stay apart. Only commit
+  authors count (no co-authors from `Co-authored-by`).
 - requirements/base.txt does not match `requirements*.txt` on basename.
 - Only the hosted accounts dependabot[bot] / renovate[bot]; self-hosted Renovate is missed.
 - PRs whose file list GitHub cannot return are `other` with a null files_changed; Stage 4 reports how many.

@@ -1,7 +1,7 @@
 import sqlite3
 import csv, json, types
 import pytest
-from pipeline import config as C, classify as K, db as D
+from pipeline import config as C, classify as K, db as D, contributors as KC
 import time
 from pipeline import quick, stage1, stage2, stage3, stage4, stage5, stage6
 from pipeline.github import Deadline, GitHub, GraphQLError, pmap
@@ -17,7 +17,25 @@ class R:
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     monkeypatch.setattr(C, "DATA", tmp_path)
+    monkeypatch.setattr(C, "MIN_BOT_PRS", 10)     # the fixtures below have about 10 bot PRs
+    # Never clone in tests: every repo has three human commit authors in the window.
+    monkeypatch.setattr(KC, "git_log", lambda name, timeout=None: ("ok", AUTHORS))
+    monkeypatch.setattr(KC, "fetch_logins", lambda gh, node_id, commits: {})
     return D.connect(":memory:")
+
+
+AUTHORS = [("s%d" % i, "Person %d" % i, "p%d@x.org" % i, "2025-01-01T00:00:00Z") for i in range(3)]
+
+
+def humans(db, repo_id, n=3, extra=()):
+    """Store n human identities (plus `extra` identity dicts) for a repo."""
+    ids = [dict(names=["Person %d" % i], emails=["p%d@x.org" % i], logins=[], n_commits=1, rule=None)
+           for i in range(n)] + list(extra)
+    with db:
+        for k, i in enumerate(ids):
+            db.execute("insert into contributors values(?,?,?,?,?,?,?)",
+                       (repo_id, k, json.dumps(i["names"]), json.dumps(i["emails"]),
+                        json.dumps(i["logins"]), i["n_commits"], i["rule"]))
 
 
 @pytest.mark.parametrize("p,e", [
@@ -53,18 +71,33 @@ def test_activity_weeks_are_152_full_weeks():
     assert all(a[1] < b[0] for a, b in zip(w, w[1:]))                      # no overlap, no gap
 
 
-def test_share_sums_js_and_ts():
-    assert K.language_share("TypeScript", {"TypeScript": 60, "JavaScript": 35, "CSS": 5}, 100) == ("js", .95)
-    assert K.check_repo(0, 0, 10, "js", .90) == "pass"
-    assert K.check_repo(0, 0, 10, "js", .899) == "language_share"
-    assert K.check_repo(0, 0, 9, "js", 1) == "stars"
+def test_primary_language_python_only():
+    assert K.language_share("Python", {"Python": 60, "C": 40}, 100) == ("python", .6)
+    assert K.check_repo(0, 0, 10, "python") == "pass"             # no minimum share
+    assert K.language_share("TypeScript", {"TypeScript": 100}, 100)[0] is None
+    assert K.language_share("JavaScript", {"Python": 90, "JavaScript": 10}, 100)[0] is None
+    assert K.check_repo(0, 0, 10, None) == "primary_language"
+    assert K.check_repo(0, 0, 9, "python") == "stars"
     assert K.language_share("Go", {"Go": 1}, 1)[0] is None
 
 
 def test_criterion5_is_per_bot():
-    assert K.criterion5([("dependabot", "js")] * 9 + [("renovate", "js")] * 9)[0] is None
-    assert K.criterion5([("dependabot", "js")] * 10 + [("renovate", "other")] * 50)[0] == "dependabot_only"
-    assert K.criterion5([("dependabot", "python")] * 10 + [("renovate", "mixed")] * 10)[0] == "both"
+    n, M = C.MIN_BOT_PRS, "MERGED"
+    assert n == 50
+    assert K.criterion5([("dependabot", "js", M)] * (n - 1) + [("renovate", "js", M)] * (n - 1))[0] is None
+    assert K.criterion5([("dependabot", "js", M)] * n + [("renovate", "other", M)] * (n - 1))[0] == "dependabot_only"
+    assert K.criterion5([("dependabot", "python", M)] * n + [("renovate", "mixed", M)] * n)[0] == "both"
+    # any kind of PR counts (GitHub Actions, Docker, not downloaded files)
+    label, counts = K.criterion5([("renovate", "other", M)] * (n - 5) + [("renovate", None, M)] * 5)
+    assert label == "renovate_only" and counts["renovate"] == {"merged": n, "merged_python": 0}
+
+
+def test_criterion5_counts_only_merged_prs():
+    n = C.MIN_BOT_PRS
+    unmerged = [("dependabot", "python", "OPEN")] * n + [("dependabot", "python", "CLOSED")] * n
+    assert K.criterion5(unmerged + [("dependabot", "python", "MERGED")] * (n - 1))[0] is None
+    label, counts = K.criterion5(unmerged + [("dependabot", "python", "MERGED")] * n)
+    assert label == "dependabot_only" and counts["dependabot"] == {"merged": n, "merged_python": n}
 
 
 def test_segments():
@@ -127,9 +160,11 @@ def test_stage2_rename_and_reused_name(db):
     assert got == {1: ("done", "a/ok"), 2: ("done", "z/new"), 3: ("gone", None)}
 
 
-def weekly_graphql(counts, fail_over=None, missing=False, empty=False):
-    """Fake GitHub GraphQL for Stage 3: counts[i] commits in week i of the window. Queries
-    asking for more than fail_over weeks fail as a whole (as a timeout would)."""
+def weekly_graphql(counts, fail_over=None, missing=False, empty=False, bots=None):
+    """Fake GitHub GraphQL for Stage 3: counts[i] commits in week i of the window, bots[i]
+    of them by bots (default 0). Queries asking for more than fail_over weeks fail as a
+    whole (as a timeout would)."""
+    bots = bots or [0] * len(counts)
     starts = {s: i for i, (s, _) in enumerate(K.activity_weeks())}
     asked = []
     def graphql(q, v):
@@ -142,8 +177,13 @@ def weekly_graphql(counts, fail_over=None, missing=False, empty=False):
             return {"node": None}, {"node": "NOT_FOUND"}
         if empty:
             return {"node": {"defaultBranchRef": None}}, {}
-        return {"node": {"defaultBranchRef": {"target": {
-            a: {"totalCount": counts[starts[since]]} for a, since in fields}}}}, {}
+        assert q.count("author: {emails: [") == len(fields)
+        assert all(e in q for e in C.BOT_COMMIT_EMAILS)
+        out = {}
+        for a, since in fields:
+            out[a] = {"totalCount": counts[starts[since]]}
+            out["b" + a[1:]] = {"totalCount": bots[starts[since]]}
+        return {"node": {"defaultBranchRef": {"target": out}}}, {}
     return graphql, asked
 
 
@@ -154,20 +194,39 @@ def test_stage3_weekly_commits_over_window(db):
     link = {"Link": '<https://api.github.com/x?per_page=1&page=2>; rel="next", '
                     '<https://api.github.com/x?per_page=1&page=345>; rel="last"'}
     rest = lambda p, **k: R(200, [{}], link) if p.endswith("/commits") else rs.pop(0)
-    graphql, asked = weekly_graphql([1] * 76 + [0] * 75 + [5])
+    # 3 commits a week; bots made 2 of them in the first 76 weeks and all 3 after that, so
+    # the median of all commits is 3 but the median of normal commits is 0.5.
+    graphql, asked = weekly_graphql([3] * 152, bots=[2] * 76 + [3] * 76)
     stage3.run(db, types.SimpleNamespace(rest=rest, graphql=graphql, pause=lambda s: None))
     row = db.execute("select * from commits").fetchone()
-    assert (row["window_status"], row["window_median"], row["total_commits"]) == ("ok", 1, 345)
-    assert len(json.loads(row["window_weeks"])) == 152 and asked == [52, 52, 48]
+    assert (row["window_status"], row["window_median"], row["window_human_median"],
+            row["total_commits"]) == ("ok", 3, 0.5, 345)
+    assert json.loads(row["window_bot_weeks"]) == [2] * 76 + [3] * 76
+    assert len(json.loads(row["window_weeks"])) == 152 and asked == [26] * 5 + [22]
+    # the normal-commit median fails, so no git log is read
+    assert row["contributors_status"] is None
     assert (row["status"], row["median"]) == ("ok", 0)                  # kept, not a criterion
     stage3.run(db, types.SimpleNamespace(rest=rest, graphql=graphql, pause=lambda s: None))
-    assert asked == [52, 52, 48]                                         # not asked again
+    assert asked == [26] * 5 + [22]                                      # not asked again
+
+
+def test_stage3_recollects_weeks_counted_without_bots(db):
+    """Weekly counts collected before bot commits were counted are collected again."""
+    with db:
+        db.execute("insert into repos(repo_id,name,node_id,verdict) values(1,'a/b','N1','pass')")
+        db.execute("insert into commits(repo_id,status,window_status,window_median,window_weeks,"
+                   "total_commits,contributors_status,human_contributors) "
+                   "values(1,'ok','ok',2,'[2]',500,'ok',3)")
+    graphql, asked = weekly_graphql([2] * 152, bots=[1] * 152)
+    stage3.run(db, types.SimpleNamespace(rest=None, graphql=graphql, pause=lambda s: None))
+    row = db.execute("select * from commits").fetchone()
+    assert (row["window_median"], row["window_human_median"]) == (2, 1) and asked
 
 
 def test_stage3_weekly_query_split_on_failure():
     graphql, asked = weekly_graphql(list(range(152)), fail_over=13)
     status, counts = stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks())
-    assert status == "ok" and counts == list(range(152))
+    assert status == "ok" and counts == [(n, 0) for n in range(152)]
     graphql, _ = weekly_graphql([0] * 152, fail_over=1)                  # fails at every size
     assert stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks()) == ("pending", None)
     graphql, _ = weekly_graphql([], missing=True)
@@ -176,20 +235,24 @@ def test_stage3_weekly_query_split_on_failure():
     assert stage3.fetch_weeks(types.SimpleNamespace(graphql=graphql), "N", K.activity_weeks()) == ("no_data", None)
 
 
-def test_final_repos_use_window_median_not_last_52_weeks(db):
+def test_final_repos_use_normal_commit_median(db):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','python',.97,'{}')")
-        db.execute("insert into commits(repo_id,status,median,window_status,window_median,total_commits) "
-                   "values(1,'ok',3,'ok',0.5,500)")
+        db.execute("insert into commits(repo_id,status,median,window_status,window_median,"
+                   "window_human_median,total_commits,human_contributors,contributors_status) "
+                   "values(1,'ok',3,'ok',3,0.5,500,3,'ok')")
+        humans(db, 1)
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):
-            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem) values(1,?,'dependabot','python')", (n,))
-    assert list(stage4.final_repos(db)) == []
+            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem,state) "
+                       "values(1,?,'dependabot','python','MERGED')", (n,))
+    assert list(stage4.final_repos(db)) == []          # 3 commits a week, but 0.5 normal ones
     with db:
-        db.execute("update commits set window_median=1, median=0")
+        db.execute("update commits set window_human_median=1, median=0")
     [f] = stage4.final_repos(db)
-    assert (f["median_weekly_commits"], f["median_weekly_commits_last_52w"]) == (1, 0)
+    assert (f["median_weekly_normal_commits"], f["median_weekly_commits"],
+            f["median_weekly_commits_last_52w"]) == (1, 3, 0)
 
 
 def test_state_db_keeps_one_window(tmp_path, monkeypatch):
@@ -213,11 +276,15 @@ def test_window_of_older_state_db_comes_from_run_records(db, monkeypatch):
     assert D.get_meta(db, "window") is None                              # nothing written
 
 
-def test_stage4_to_6(db):
+def test_stage4_to_6(db, monkeypatch):
+    # 10 merged PRs (#1 Dockerfile, #4-11 uv.lock, #12 files unavailable); the open #2 and
+    # closed #3 do not count.
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','python',.97,'{}')")
-        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,500)")
+        db.execute("insert into commits(repo_id,window_status,window_median,window_human_median,total_commits,"
+                   "human_contributors,contributors_status) values(1,'ok',1,1,500,3,'ok')")
+        humans(db, 1)
     def pr(n, state="MERGED", created="2026-01-01T00:00:00Z", login="dependabot"):
         return dict(id="P%d" % n, number=n, title="t", state=state, createdAt=created,
                     mergedAt=created if state == "MERGED" else None,
@@ -248,9 +315,13 @@ def test_stage4_to_6(db):
     assert {r["pr_number"]: r["state"] for r in rows}["3"] == "CLOSED"
     assert "13" not in {r["pr_number"] for r in rows}
     f = list(csv.DictReader(open(C.DATA / "final_repos.csv")))
+    assert (f[0]["dependabot_merged"], f[0]["dependabot_merged_python"]) == ("10", "8")
     assert f[0]["bot"] == "dependabot_only" and f[0]["ecosystem"] == "python"
     stage6.run(db)
     with pytest.raises(SystemExit): stage6.run(db)        # never overwrites answers
+    monkeypatch.setattr(C, "MIN_BOT_PRS", 11)
+    stage4.export(db)
+    assert list(csv.DictReader(open(C.DATA / "final_repos.csv"))) == []    # 10 merged < 11
 
 
 def test_client_waits():
@@ -285,7 +356,7 @@ def test_wait_past_deadline_stops():
 
 
 class QuickGH:
-    """Every candidate resolves, passes criteria 1-4, and has 10 uv.lock PRs."""
+    """Every candidate resolves, passes every Stage 2-3 criterion, and has 10 merged uv.lock PRs."""
     def __init__(s, dies_after=None):
         s.remaining, s.deadline, s.left, s.seen = {}, None, dies_after, []
     def pause(s, n): pass
@@ -296,12 +367,15 @@ class QuickGH:
             return R(200, {"items": []})
         if path.endswith("/commits"):
             return R(200, [{}], {"Link": '<https://api.github.com/x?per_page=1&page=150>; rel="last"'})
+        if path.endswith("/contributors"):
+            return R(200, [{"login": "u%d" % i, "type": "User"} for i in range(3)])
         return R(200, [{"total": 2}] * 52)
     def graphql(s, q, v):
         if "history(" in q:
-            n = q.count("history(")
-            return {"node": {"defaultBranchRef": {"target": {
-                "w%d" % i: {"totalCount": 2} for i in range(n)}}}}, {}
+            n = q.count("history(") // 2
+            target = {"w%d" % i: {"totalCount": 2} for i in range(n)}
+            target.update({"b%d" % i: {"totalCount": 1} for i in range(n)})
+            return {"node": {"defaultBranchRef": {"target": target}}}, {}
         if "isFork" in q:
             if s.left is not None:
                 if s.left == 0: raise Deadline()
@@ -390,7 +464,9 @@ def test_security_step(db):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','js',.97,'{}')")
-        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,500)")
+        db.execute("insert into commits(repo_id,window_status,window_median,window_human_median,total_commits,"
+                   "human_contributors,contributors_status) values(1,'ok',1,1,500,3,'ok')")
+        humans(db, 1)
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):     # 10 js PRs, so the repo passes criterion 5
             real = n == 1
@@ -424,11 +500,14 @@ def test_security_interrupt_still_writes_csvs(db, capsys):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','js',.97,'{}')")
-        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,500)")
+        db.execute("insert into commits(repo_id,window_status,window_median,window_human_median,total_commits,"
+                   "human_contributors,contributors_status) values(1,'ok',1,1,500,3,'ok')")
+        humans(db, 1)
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):
             db.execute("insert into bot_prs values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       (1, n, "P%d" % n, "dependabot", "OPEN", "2026-06-01T00:00:00Z", None, None, "u",
+                       (1, n, "P%d" % n, "dependabot", "MERGED", "2026-06-01T00:00:00Z",
+                        "2026-06-02T00:00:00Z", "2026-06-02T00:00:00Z", "u",
                         "dependabot/npm_and_yarn/x", "main", "Bump x", "Bumps [x](y) from 1.0.0 to 1.0.1.",
                         "", None, "js", json.dumps(["package.json"]), 1, ""))
     class Lookup:
@@ -548,12 +627,12 @@ def test_priority_alternates_sampled_groups():
 def test_dates_and_commits_criteria():
     from pipeline.classify import utc
     assert utc("2026-06-01T01:00:00+02:00") == "2026-05-31T23:00:00Z"      # offsets normalised
-    ok = dict(created_at="2023-12-31T23:59:59Z", last_commit_at="2026-06-01T00:00:00Z")
-    assert K.check_repo(0, 0, 10, "js", .95, **ok) == "pass"
-    assert K.check_repo(0, 0, 10, "js", .95, "2024-01-01T00:00:00Z", ok["last_commit_at"]) == "created"
-    assert K.check_repo(0, 0, 10, "js", .95, ok["created_at"], "2026-05-31T23:59:59Z") == "last_commit"
-    assert K.check_repo(0, 0, 10, "js", .95, ok["created_at"], "") == "last_commit"   # empty repo
-    assert K.check_repo(0, 0, 10, "js", .95) == "pass"                    # dates not looked up yet
+    ok = dict(created_at="2023-12-31T23:59:59Z", last_commit_at="2026-10-30T00:00:00Z")
+    assert K.check_repo(0, 0, 10, "python", **ok) == "pass"
+    assert K.check_repo(0, 0, 10, "python", "2024-01-01T00:00:00Z", ok["last_commit_at"]) == "created"
+    assert K.check_repo(0, 0, 10, "python", ok["created_at"], "2026-10-29T23:59:59Z") == "last_commit"
+    assert K.check_repo(0, 0, 10, "python", ok["created_at"], "") == "last_commit"   # empty repo
+    assert K.check_repo(0, 0, 10, "python") == "pass"                    # dates not looked up yet
 
 
 def test_recheck_requeues_old_lookups_and_applies_criteria(db):
@@ -573,11 +652,128 @@ def test_final_repos_need_100_commits(db):
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','python',.97,'{}')")
-        db.execute("insert into commits(repo_id,window_status,window_median,total_commits) values(1,'ok',1,99)")
+        db.execute("insert into commits(repo_id,window_status,window_median,window_human_median,total_commits,"
+                   "human_contributors,contributors_status) values(1,'ok',1,1,99,3,'ok')")
+        humans(db, 1)
         db.execute("insert into scans values(1,'ok','')")
         for n in range(1, 11):
-            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem) values(1,?,'dependabot','python')", (n,))
+            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem,state) "
+                       "values(1,?,'dependabot','python','MERGED')", (n,))
     assert list(stage4.final_repos(db)) == []
     with db:
         db.execute("update commits set total_commits=100")
     assert len(list(stage4.final_repos(db))) == 1
+
+
+# --- human contributors ------------------------------------------------------------------
+
+def ident(names, emails=(), logins=()):
+    return dict(names=list(names), emails=list(emails), logins=list(logins), n_commits=1)
+
+
+def test_parse_log_keeps_window_by_author_date():
+    text = "\n".join(["a\x00Ann\x00ann@x.org\x002024-01-01T00:30:00+01:00",   # 2023-12-31 UTC
+                      "b\x00Bob\x00bob@x.org\x002024-01-01T00:00:00Z",
+                      "c\x00Cy\x00cy@x.org\x002026-11-30T23:59:59Z",
+                      "d\x00Di\x00di@x.org\x002026-12-01T00:00:00Z", "garbage"])
+    assert [c[0] for c in KC.parse_log(text)] == ["b", "c"]
+
+
+def test_identities_merge_by_email_or_name():
+    commits = [("1", "Ann Lee", "ann@work.org", ""), ("2", "ann lee", "ann@home.org", ""),   # same name
+               ("3", "A. Lee", "ANN@home.org", ""),                                         # same email
+               ("4", "Bob", "bob@x.org", ""), ("5", "Bob", "bob@x.org", ""),
+               ("6", "dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com", "")]
+    ids = KC.merge_identities(commits, {"bob@x.org": "bobby"})
+    assert [(i["n_commits"], len(i["names"]), len(i["emails"])) for i in ids] == [(3, 3, 2), (2, 1, 1), (1, 1, 1)]
+    assert ids[1]["logins"] == ["bobby"] and ids[2]["logins"] == ["dependabot[bot]"]
+
+
+@pytest.mark.parametrize("i,rule", [
+    (ident(["dependabot[bot]"], ["49699333+dependabot[bot]@users.noreply.github.com"]), "bot_account"),
+    (ident(["Renovate Bot"], ["bot@renovateapp.com"], ["renovate-bot"]), "login_suffix"),
+    (ident(["x"], [], ["deploy_bot"]), "login_suffix"),
+    (ident(["github-actions"], ["github-actions@github.com"]), "known_account"),
+    (ident(["Mergify"], ["noreply@mergify.io"]), "known_account"),
+    (ident(["codecov-io"], [], ["codecov-io"]), "known_account"),
+    (ident(["allcontributors[bot]"], ["a@b.c"]), "known_account"),
+    (ident(["Release Robot"], ["r@x.org"]), "name_pattern"),
+    (ident(["Pavel Pautov"], ["pp@x.org"]), "name_pattern"),     # 'auto' inside a surname: a person
+    (ident(["Ann Lee"], ["123+annlee@users.noreply.github.com"], ["annlee"]), None),
+])
+def test_bot_rules(i, rule):
+    assert KC.bot_rule(i) == rule
+
+
+def test_contributor_verdict_and_manual_review(monkeypatch):
+    people = [dict(ident(["P%d" % k]), rule=None) for k in range(2)]
+    flagged = dict(ident(["Pavel Pautov"]), rule="name_pattern")
+    bot = dict(ident(["ci-bot"]), rule="login_suffix")
+    assert KC.verdict(people + [bot], {}) == ("fail", 2, 0)
+    assert KC.verdict(people + [flagged], {}) == ("review", 2, 1)       # waits for a decision
+    assert KC.verdict(people + [flagged], {"pavel pautov": "human"}) == ("pass", 3, 0)
+    assert KC.verdict(people + [flagged], {"pavel pautov": "bot"}) == ("fail", 2, 0)
+    assert KC.verdict(people + [dict(ident(["P2"]), rule=None)], {}) == ("pass", 3, 0)
+
+
+def test_load_decisions(tmp_path):
+    f = tmp_path / "d.csv"
+    f.write_text("name,decision,emails\nPavel  Pautov,Human,x\nRelease Robot,bot,\nUndecided,,\n")
+    assert KC.load_decisions(f) == {"pavel pautov": "human", "release robot": "bot"}
+    f.write_text("name,decision\nX,maybe\n")
+    with pytest.raises(SystemExit): KC.load_decisions(f)
+    assert KC.load_decisions(tmp_path / "missing.csv") == {}
+
+
+def test_logins_from_one_commit_per_email():
+    asked = []
+    def graphql(q, v):
+        asked.append(q.count("object(oid"))
+        return {"node": {"c0": {"author": {"user": {"login": "ann"}}}, "c1": {"author": {"user": None}}}}, {}
+    commits = [("s1", "Ann", "Ann@x.org", ""), ("s2", "Ann", "ann@x.org", ""), ("s3", "Bot", "b@x.org", "")]
+    assert KC.fetch_logins(types.SimpleNamespace(graphql=graphql), "N", commits) == {"ann@x.org": "ann"}
+    assert asked == [2]
+
+
+def test_stage3_contributors_only_for_repos_passing_commit_criteria(db, monkeypatch):
+    with db:
+        db.executemany("insert into repos(repo_id,name,node_id,verdict) values(?,?,?,'pass')",
+                       [(1, "a/ok", "N1"), (2, "a/quiet", "N2")])
+        db.executemany("insert into commits(repo_id,status,window_status,window_median,window_human_median,"
+                       "window_weeks,total_commits) values(?,'ok','ok',1,?,'[1]',500)", [(1, 1), (2, 0)])
+    cloned = []
+    log = AUTHORS + [("s9", "Ann Robot", "r@x.org", "2025-01-01T00:00:00Z"),
+                     ("s8", "github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com",
+                      "2025-01-01T00:00:00Z")]
+    monkeypatch.setattr(KC, "git_log", lambda name, timeout=None: (cloned.append(name), ("ok", log))[1])
+    stage3.count_contributors(db, None)
+    assert cloned == ["a/ok"]
+    row = db.execute("select * from commits where repo_id=1").fetchone()
+    assert (row["contributors_status"], row["human_contributors"], row["review_contributors"]) == ("ok", 3, 1)
+    rules = sorted(str(r[0]) for r in db.execute("select rule from contributors where repo_id=1"))
+    assert rules == ["None", "None", "None", "bot_account", "name_pattern"]
+    stage3.count_contributors(db, None)
+    assert cloned == ["a/ok"]                                            # not cloned again
+
+
+def test_final_repos_need_more_than_2_human_contributors(db, monkeypatch):
+    with db:
+        db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
+                   "values(1,'N','a/b','pass','done','python',.97,'{}')")
+        db.execute("insert into commits(repo_id,window_status,window_median,window_human_median,total_commits,"
+                   "human_contributors,review_contributors,contributors_status) values(1,'ok',1,1,500,2,1,'ok')")
+        db.execute("insert into scans values(1,'ok','')")
+        for n in range(1, 11):
+            db.execute("insert into bot_prs(repo_id,pr_number,bot,ecosystem,state) "
+                       "values(1,?,'dependabot','python','MERGED')", (n,))
+    humans(db, 1, 2, [dict(names=["Ann Robot"], emails=["r@x.org"], logins=[], n_commits=4, rule="name_pattern")])
+    waiting = []
+    assert list(stage4.final_repos(db, {}, waiting)) == [] and waiting[0][0] == "a/b"
+    stage4.export(db)
+    [r] = csv.DictReader(open(C.DATA / "contributors_to_review.csv"))
+    assert (r["name"], r["decision"], r["decides_repos"], r["n_commits"]) == ("Ann Robot", "", "a/b", "4")
+    (C.DATA / KC.DECISIONS).write_text("name,decision\nAnn Robot,human\n")
+    [f] = stage4.final_repos(db)
+    assert f["human_contributors"] == 3
+    (C.DATA / KC.DECISIONS).write_text("name,decision\nann robot,bot\n")
+    assert list(stage4.final_repos(db)) == []

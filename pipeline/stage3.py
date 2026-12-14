@@ -1,18 +1,23 @@
-"""Stage 3: median weekly commits (criterion 4) and total commits.
+"""Stage 3: median weekly normal commits, total commits, human contributors.
 
-Criterion 4 uses weekly commit counts over the study window (count_weeks, GraphQL).
+The activity criterion uses weekly counts of normal (non-bot) commits over the study window
+(count_weeks, GraphQL).
 GitHub's last-52-weeks statistics (REST stats/commit_activity) are still collected, for
 reference only: they cover the year before collection, not the window.
 
 What this stage does
 --------------------
-For every repo that passed Stage 2 (verdict = 'pass'), it collects three activity measures:
+For every repo that passed Stage 2 (verdict = 'pass'), it collects:
 
-1. Weekly commit counts over the study window (count_weeks). The median of these is
-   criterion 4: the repo must be actively developed (MIN_MEDIAN_WEEKLY_COMMITS).
+1. Weekly commit counts over the study window (count_weeks): all commits, and commits
+   authored by bots (config.BOT_COMMIT_EMAILS). Normal commits = all - bot. Their median
+   must be at least MIN_MEDIAN_WEEKLY_COMMITS.
 2. Total commits on the default branch, all time (count_commits). Repos need at least
    MIN_TOTAL_COMMITS.
-3. GitHub's own statistics for the last 52 weeks (the loop in `run`). Kept for reference
+3. Human contributors (count_contributors, see contributors.py), for repos that pass 1 and 2:
+   distinct commit authors in the window from git log, identities merged by email/name, bots
+   removed. Repos need more than 2 (MIN_HUMAN_CONTRIBUTORS).
+4. GitHub's own statistics for the last 52 weeks (the loop in `run`). Kept for reference
    only; no criterion uses them.
 
 Input:  `repos` rows with verdict = 'pass' (Stage 2).
@@ -25,6 +30,7 @@ import json
 from urllib.parse import parse_qs, urlparse
 
 from . import config as C
+from . import contributors as K_contrib
 from .classify import activity_weeks, median_commits
 from .db import now
 from .github import GraphQLError, pmap
@@ -39,6 +45,7 @@ def run(db, gh, rounds=C.STATS_ROUNDS):
                    "SELECT repo_id, 'pending', 'pending' FROM repos WHERE verdict='pass'")
     count_commits(db, gh)
     count_weeks(db, gh)
+    count_contributors(db, gh)          # needs the two counts above
 
     # Last-52-weeks statistics (reference only). GitHub computes these on request: the first
     # request for a repo often gets "202 Accepted, still computing" and no data. So the repos
@@ -64,18 +71,22 @@ def run(db, gh, rounds=C.STATS_ROUNDS):
 def weeks_query(weeks):
     """Commit counts of the default branch for each (since, until) week, by repo node id.
 
-    One query asks for many weeks at once: each week gets an alias (w0, w1, ...) holding the
-    number of commits made between its `since` and `until` times."""
-    fields = "\n".join('w%d: history(since: "%s", until: "%s") { totalCount }' % (i, s, u)
-                       for i, (s, u) in enumerate(weeks))
+    One query asks for many weeks at once: each week gets two aliases, w0, w1, ... holding
+    the number of commits made between its `since` and `until` times, and b0, b1, ... the
+    number of those authored by one of the bot emails (GitHub matches any of them)."""
+    emails = ", ".join('"%s"' % e for e in C.BOT_COMMIT_EMAILS)
+    fields = "\n".join(
+        'w%d: history(since: "%s", until: "%s") { totalCount }\n'
+        'b%d: history(since: "%s", until: "%s", author: {emails: [%s]}) { totalCount }'
+        % (i, s, u, i, s, u, emails) for i, (s, u) in enumerate(weeks))
     return ("query($id: ID!) { node(id: $id) { ... on Repository { defaultBranchRef { "
             "target { ... on Commit {\n%s\n} } } } } }" % fields)
 
 
 def fetch_weeks(gh, node_id, weeks, size=None):
-    """Network only: ('ok', [count per week]) | ('no_data', None) (empty repo, no default
-    branch) | ('gone', None) | ('pending', None) (failed even in small queries; retried on
-    the next run). Queries of `size` weeks, halved down to 4 if GitHub fails on one.
+    """Network only: ('ok', [(all commits, bot commits) per week]) | ('no_data', None)
+    (empty repo, no default branch) | ('gone', None) | ('pending', None) (failed even in
+    small queries; retried on the next run). Queries of `size` weeks, halved down to 4 if GitHub fails on one.
 
     Asking for many weeks in one query is fast but can time out on GitHub's side for very
     busy repos. When that happens, the failed part is asked again in smaller pieces."""
@@ -95,9 +106,10 @@ def fetch_weeks(gh, node_id, weeks, size=None):
         if node is not None and not node.get("defaultBranchRef"):
             return "no_data", None              # empty repo: no branch, so no commits
         target = (node or {}).get("defaultBranchRef", {}).get("target") or {}
-        # One count per week in this part; None where GitHub left a week out.
-        got = [(target.get("w%d" % k) or {}).get("totalCount") for k in range(len(part))]
-        if data is None or None in got:
+        # (all, bot) per week in this part; None where GitHub left a count out.
+        got = [((target.get("w%d" % k) or {}).get("totalCount"),
+                (target.get("b%d" % k) or {}).get("totalCount")) for k in range(len(part))]
+        if data is None or any(None in g for g in got):
             if size <= 4:                       # already tiny and still failing: give up for now
                 return "pending", None
             status, sub = fetch_weeks(gh, node_id, part, max(4, size // 2))
@@ -108,27 +120,41 @@ def fetch_weeks(gh, node_id, weeks, size=None):
     return "ok", counts
 
 
+# Repos whose weekly counts are still to collect: never collected, or collected before bot
+# commits were counted (window_status 'ok' but no window_human_median).
+WEEKS_TODO = ("(COALESCE(c.window_status,'pending')='pending' OR "
+              "(c.window_status='ok' AND c.window_human_median IS NULL))")
+
+
+def human_weeks(pairs):
+    """[(all, bot) per week] -> [normal (non-bot) commits per week]."""
+    return [max(0, total - bot) for total, bot in pairs]
+
+
 def count_weeks(db, gh):
-    """Criterion 4: median weekly commits over the study window."""
+    """Activity criterion: median weekly normal (non-bot) commits over the study window."""
     rows = [dict(r) for r in db.execute(
         "SELECT c.repo_id, r.name, r.node_id FROM commits c JOIN repos r USING(repo_id) "
-        "WHERE r.verdict='pass' AND COALESCE(c.window_status,'pending')='pending' "
-        "ORDER BY c.repo_id")]
+        "WHERE r.verdict='pass' AND " + WEEKS_TODO + " ORDER BY c.repo_id")]
     if not rows:
         return
     weeks = activity_weeks()        # [(since, until), ...] for each full week of the window
     print("  stage 3: weekly commits of %d repos over %d weeks (%s .. %s)" % (
         len(rows), len(weeks), weeks[0][0][:10], weeks[-1][1][:10]), flush=True)
     left = 0
-    for r, (status, counts) in pmap(lambda r: (r, fetch_weeks(gh, r["node_id"], weeks)), rows):
+    for r, (status, pairs) in pmap(lambda r: (r, fetch_weeks(gh, r["node_id"], weeks)), rows):
         if status == "pending":
             left += 1               # nothing saved: the repo is tried again on the next run
             continue
+        counts = [t for t, _ in pairs] if pairs else None
+        bots = [b for _, b in pairs] if pairs else None
         with db:
             db.execute("UPDATE commits SET window_status=?, window_median=?, window_weeks=?, "
-                       "window_collected_at=? WHERE repo_id=?",
-                       (status, median_commits(counts) if counts else None,
-                        json.dumps(counts), now(), r["repo_id"]))
+                       "window_bot_weeks=?, window_human_median=?, window_collected_at=? "
+                       "WHERE repo_id=?",
+                       (status, median_commits(counts) if counts else None, json.dumps(counts),
+                        json.dumps(bots), median_commits(human_weeks(pairs)) if pairs else None,
+                        now(), r["repo_id"]))
     if left:
         print("  %d repos without weekly counts yet; rerun stage3 (they are not rejected)" % left)
 
@@ -165,6 +191,52 @@ def count_commits(db, gh):
         if n is not None:
             with db:
                 db.execute("UPDATE commits SET total_commits=? WHERE repo_id=?", (n, r["repo_id"]))
+
+
+def contributors_of(gh, repo):
+    """Network only: (status, identities) for one repo; see contributors.py."""
+    status, commits = K_contrib.git_log(repo["name"])
+    if status != "ok":
+        return status, None
+    logins = K_contrib.fetch_logins(gh, repo["node_id"], commits) if commits else {}
+    if logins is None:
+        return "pending", None
+    ids = K_contrib.merge_identities(commits, logins)
+    for i in ids:
+        i["rule"] = K_contrib.bot_rule(i)
+    return "ok", ids
+
+
+# Repos that pass the other Stage 3 criteria and still need their contributors.
+CONTRIBUTORS_TODO = ("r.verdict='pass' AND c.window_human_median >= %d AND c.total_commits >= %d "
+                     "AND COALESCE(c.contributors_status,'pending')='pending'"
+                     % (C.MIN_MEDIAN_WEEKLY_COMMITS, C.MIN_TOTAL_COMMITS))
+
+
+def count_contributors(db, gh):
+    """Human contributors (git log of the window), for repos passing the commit criteria."""
+    rows = [dict(r) for r in db.execute(
+        "SELECT c.repo_id, r.name, r.node_id FROM commits c JOIN repos r USING(repo_id) "
+        "WHERE " + CONTRIBUTORS_TODO + " ORDER BY c.repo_id")]
+    if not rows:
+        return
+    print("  stage 3: commit authors (git log) of %d repos" % len(rows), flush=True)
+    left = 0
+    for r, (status, ids) in pmap(lambda r: (r, contributors_of(gh, r)), rows):
+        if status == "pending":
+            left += 1
+            continue
+        rules = [i["rule"] for i in ids or []]
+        with db:
+            db.execute("DELETE FROM contributors WHERE repo_id=?", (r["repo_id"],))
+            db.executemany("INSERT INTO contributors VALUES(?,?,?,?,?,?,?)", [
+                (r["repo_id"], k, json.dumps(i["names"]), json.dumps(i["emails"]),
+                 json.dumps(i["logins"]), i["n_commits"], i["rule"]) for k, i in enumerate(ids or [])])
+            db.execute("UPDATE commits SET contributors_status=?, human_contributors=?, "
+                       "review_contributors=? WHERE repo_id=?",
+                       (status, rules.count(None), rules.count("name_pattern"), r["repo_id"]))
+    if left:
+        print("  %d repos without commit authors yet; rerun stage3" % left)
 
 
 def store(db, r, resp):

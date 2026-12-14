@@ -19,10 +19,20 @@ CREATE TABLE IF NOT EXISTS repos(
   collected_at TEXT, created_at TEXT, last_commit_at TEXT);
 -- Stage 3. status / median / weeks: GitHub's last-52-weeks statistics at collection time
 -- (kept for reference, not a criterion). window_*: weekly counts over the study window
--- (classify.activity_weeks), the activity criterion. Both statuses: pending | ok | no_data | gone
+-- (classify.activity_weeks): window_weeks all commits, window_bot_weeks commits by bots
+-- (config.BOT_COMMIT_EMAILS); window_human_median, the median of their difference, is the
+-- activity criterion. Both statuses: pending | ok | no_data | gone.
+-- Human contributors (contributors.py): contributors_status pending | ok | gone;
+-- human_contributors = identities no bot rule applies to; review_contributors = identities
+-- only flagged by the name pattern (bot or human after manual review).
 CREATE TABLE IF NOT EXISTS commits(
   repo_id INTEGER PRIMARY KEY, status TEXT, median REAL, weeks TEXT, collected_at TEXT,
   total_commits INT);
+-- One row per merged commit identity of a repo (commits authored in the window).
+-- rule: bot_account | login_suffix | known_account | name_pattern (manual check) | NULL (human)
+CREATE TABLE IF NOT EXISTS contributors(
+  repo_id INT, idx INT, names TEXT, emails TEXT, logins TEXT, n_commits INT, rule TEXT,
+  PRIMARY KEY(repo_id, idx));
 CREATE TABLE IF NOT EXISTS scans(
   repo_id INTEGER PRIMARY KEY, status TEXT, collected_at TEXT);
 -- Bot PRs opened in the window, in any state (state: OPEN | CLOSED | MERGED).
@@ -66,12 +76,15 @@ def migrate(db):
 ADDED_COLUMNS = (("repos", "created_at", "TEXT"), ("repos", "last_commit_at", "TEXT"),
                  ("commits", "total_commits", "INT"),
                  ("commits", "window_status", "TEXT"), ("commits", "window_median", "REAL"),
-                 ("commits", "window_weeks", "TEXT"), ("commits", "window_collected_at", "TEXT"))
+                 ("commits", "window_weeks", "TEXT"), ("commits", "window_collected_at", "TEXT"),
+                 ("commits", "window_bot_weeks", "TEXT"), ("commits", "window_human_median", "REAL"),
+                 ("commits", "human_contributors", "INT"), ("commits", "review_contributors", "INT"),
+                 ("commits", "contributors_status", "TEXT"))
 
 
 def add_columns(db):
     """Columns added after the first runs (criteria: created, last commit, total commits,
-    activity over the study window)."""
+    activity over the study window, normal commits, human contributors)."""
     for table, col, typ in ADDED_COLUMNS:
         if col not in [r[1] for r in db.execute("PRAGMA table_info(%s)" % table)]:
             db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, typ))
