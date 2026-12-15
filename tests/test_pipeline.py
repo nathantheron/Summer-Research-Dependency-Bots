@@ -84,12 +84,22 @@ def test_primary_language_python_only():
 def test_criterion5_is_per_bot():
     n, M = C.MIN_BOT_PRS, "MERGED"
     assert n == 50
-    assert K.criterion5([("dependabot", "js", M)] * (n - 1) + [("renovate", "js", M)] * (n - 1))[0] is None
-    assert K.criterion5([("dependabot", "js", M)] * n + [("renovate", "other", M)] * (n - 1))[0] == "dependabot_only"
+    assert K.criterion5([("dependabot", "python", M)] * (n - 1) + [("renovate", "python", M)] * (n - 1))[0] is None
+    assert K.criterion5([("dependabot", "python", M)] * n + [("renovate", "python", M)] * (n - 1))[0] == "dependabot_only"
     assert K.criterion5([("dependabot", "python", M)] * n + [("renovate", "mixed", M)] * n)[0] == "both"
-    # any kind of PR counts (GitHub Actions, Docker, not downloaded files)
-    label, counts = K.criterion5([("renovate", "other", M)] * (n - 5) + [("renovate", None, M)] * 5)
-    assert label == "renovate_only" and counts["renovate"] == {"merged": n, "merged_python": 0}
+
+
+def test_criterion5_counts_only_python_prs():
+    """Only PRs touching Python dependency files ('python' or 'mixed') count toward the
+    threshold; JS, GitHub Actions, Docker and not-downloaded PRs do not."""
+    n, M = C.MIN_BOT_PRS, "MERGED"
+    label, counts = K.criterion5([("renovate", "js", M)] * n + [("renovate", "other", M)] * n
+                                 + [("renovate", None, M)] * n)
+    assert label is None and counts["renovate"] == {"merged": 3 * n, "merged_python": 0}
+    mix = [("dependabot", "python", M)] * (n - 1) + [("dependabot", "js", M)] * n
+    assert K.criterion5(mix)[0] is None
+    label, counts = K.criterion5(mix + [("dependabot", "mixed", M)])
+    assert label == "dependabot_only" and counts["dependabot"] == {"merged": 2 * n, "merged_python": n}
 
 
 def test_criterion5_counts_only_merged_prs():
@@ -278,7 +288,8 @@ def test_window_of_older_state_db_comes_from_run_records(db, monkeypatch):
 
 def test_stage4_to_6(db, monkeypatch):
     # 10 merged PRs (#1 Dockerfile, #4-11 uv.lock, #12 files unavailable); the open #2 and
-    # closed #3 do not count.
+    # closed #3 do not count. Only the 8 touching uv.lock count toward criterion 5.
+    monkeypatch.setattr(C, "MIN_BOT_PRS", 8)
     with db:
         db.execute("insert into repos(repo_id,node_id,name,verdict,status,ecosystem,language_share,languages) "
                    "values(1,'N','a/b','pass','done','python',.97,'{}')")
@@ -319,9 +330,9 @@ def test_stage4_to_6(db, monkeypatch):
     assert f[0]["bot"] == "dependabot_only" and f[0]["ecosystem"] == "python"
     stage6.run(db)
     with pytest.raises(SystemExit): stage6.run(db)        # never overwrites answers
-    monkeypatch.setattr(C, "MIN_BOT_PRS", 11)
+    monkeypatch.setattr(C, "MIN_BOT_PRS", 9)
     stage4.export(db)
-    assert list(csv.DictReader(open(C.DATA / "final_repos.csv"))) == []    # 10 merged < 11
+    assert list(csv.DictReader(open(C.DATA / "final_repos.csv"))) == []    # 8 Python merged < 9
 
 
 def test_client_waits():
@@ -468,14 +479,14 @@ def test_security_step(db):
                    "human_contributors,contributors_status) values(1,'ok',1,1,500,3,'ok')")
         humans(db, 1)
         db.execute("insert into scans values(1,'ok','')")
-        for n in range(1, 11):     # 10 js PRs, so the repo passes criterion 5
+        for n in range(1, 11):     # 10 PRs touching JS and Python files: passes criterion 5
             real = n == 1
             db.execute("insert into bot_prs values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (1, n, "P%d" % n, "dependabot", "MERGED", "2026-06-01T00:00:00Z",
                         "2026-06-02T00:00:00Z", "2026-06-02T00:00:00Z", "u%d" % n,
                         fx["head_ref"] if real else "dependabot/npm_and_yarn/x",
                         "main", fx["title"] if real else "Bump x", fx["body"] if real else "",
-                        "", None, "js", json.dumps(["package.json"]), 1, ""))
+                        "", None, "mixed", json.dumps(["package.json", "requirements.txt"]), 1, ""))
     adv = {"id": "GHSA-xxxx-xxxx-xxxx", "aliases": ["CVE-2026-0001"], "summary": "ReDoS",
            "published": "2026-01-01T00:00:00Z", "database_specific": {"severity": "HIGH"},
            "affected": [{"package": {"ecosystem": "npm", "name": "minimatch"},
@@ -509,7 +520,7 @@ def test_security_interrupt_still_writes_csvs(db, capsys):
                        (1, n, "P%d" % n, "dependabot", "MERGED", "2026-06-01T00:00:00Z",
                         "2026-06-02T00:00:00Z", "2026-06-02T00:00:00Z", "u",
                         "dependabot/npm_and_yarn/x", "main", "Bump x", "Bumps [x](y) from 1.0.0 to 1.0.1.",
-                        "", None, "js", json.dumps(["package.json"]), 1, ""))
+                        "", None, "mixed", json.dumps(["package.json", "requirements.txt"]), 1, ""))
     class Lookup:
         cache_hits, unparsed = 0, {}
         def affecting(s, *a):
@@ -777,3 +788,21 @@ def test_final_repos_need_more_than_2_human_contributors(db, monkeypatch):
     assert f["human_contributors"] == 3
     (C.DATA / KC.DECISIONS).write_text("name,decision\nann robot,bot\n")
     assert list(stage4.final_repos(db)) == []
+
+
+def test_client_waits_out_a_lost_connection(monkeypatch):
+    import requests
+    def session(n_fail):
+        calls = {"n": 0}
+        def request(*a, **k):
+            calls["n"] += 1
+            if calls["n"] <= n_fail:
+                raise requests.ConnectionError("Failed to resolve 'api.github.com'")
+            return R(200, {"ok": 1})
+        return types.SimpleNamespace(headers={}, request=request)
+    slept = []
+    g = GitHub("t", session(12), slept.append)          # more failures than the old 6 retries
+    assert g.rest("/x").json() == {"ok": 1} and len(slept) == 12
+    monkeypatch.setattr(C, "NETWORK_PATIENCE", -1)      # gave up waiting
+    with pytest.raises(requests.ConnectionError):
+        GitHub("t", session(99), lambda s: None).rest("/x")

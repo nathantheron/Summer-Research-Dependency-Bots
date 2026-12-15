@@ -10,9 +10,9 @@ commits, total commits and human contributors, see PASSES below), it:
 2. Gets the list of files each bot PR changed, and classifies the PR by the dependency
    files it touched: 'js' (package.json, lock files, ...), 'python' (requirements*.txt,
    pyproject.toml, ...), 'mixed' (both), or 'other' (neither). See classify.classify_pr.
-3. Applies criterion 5: a repo needs at least MIN_BOT_PRS *merged* PRs from one bot, of
-   any kind (open and closed-unmerged PRs are still downloaded and exported, but do not
-   count). The file classes are kept for analysis, not as a criterion.
+3. Applies criterion 5: a repo needs at least MIN_BOT_PRS *merged* PRs from one bot that
+   touch Python dependency files (class 'python' or 'mixed'). Open, closed-unmerged and
+   non-Python PRs are still downloaded and exported, but do not count.
    The repo is labelled 'dependabot_only', 'renovate_only' or 'both' (classify.criterion5).
 4. Writes the CSV outputs (see `export`).
 
@@ -176,8 +176,8 @@ def scan(gh, repo):
         # Merged PRs per bot, e.g. {'dependabot': 37}
         merged = Counter(b for b, p in found if p["state"] == "MERGED")
         files = {}
-        # Fewer than MIN_BOT_PRS merged PRs from each bot cannot meet criterion 5: skip the
-        # file requests. Otherwise files are fetched for all the repo's bot PRs, any state.
+        # Fewer than MIN_BOT_PRS merged PRs (of any kind) from each bot cannot give
+        # MIN_BOT_PRS merged Python PRs, so cannot meet criterion 5: skip the file requests. Otherwise files are fetched for all the repo's bot PRs, any state.
         if merged and max(merged.values()) >= C.MIN_BOT_PRS:
             files = files_for(gh, repo["name"], [p for _, p in found])
         return repo, found, files, None

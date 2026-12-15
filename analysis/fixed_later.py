@@ -30,8 +30,13 @@ from pipeline.advisory_db import LocalAdvisories  # noqa: E402
 from pipeline.parsing import parse_pr  # noqa: E402
 
 
-def fixed_later(state_db: Path) -> pd.DataFrame:
-    """One row per closed security PR: repo_id, pr_number, fixed_at (or NaT), fixed_by_pr."""
+def fixed_later(state_db: Path, repo_ids=None) -> pd.DataFrame:
+    """One row per closed security PR: repo_id, pr_number, fixed_at (or NaT), fixed_by_pr.
+    repo_ids: only look at these repos (e.g. the final repos being analysed). None = every repo
+    in state.db, which is slow: it parses every merged bot PR in the database."""
+    # SQL filter on repo_id; the ids are integers, so they are written into the query directly.
+    only = "" if repo_ids is None else \
+        " AND repo_id IN (%s)" % ",".join(str(int(i)) for i in set(repo_ids))
     db = sqlite3.connect("file:%s?mode=ro" % Path(state_db).as_posix(), uri=True)
     db.row_factory = sqlite3.Row
     lookup = LocalAdvisories.open(C.ADVISORY_DB, download=False)
@@ -39,7 +44,7 @@ def fixed_later(state_db: Path) -> pd.DataFrame:
     merged = collections.defaultdict(list)     # (repo, branch, package) -> [(merged_at, pr_number, update)]
     # Every query is read in full before working on it, so no read stays open on state.db.
     for r in db.execute("SELECT repo_id, pr_number, bot, merged_at, title, body, head_ref, base_ref, files "
-                        "FROM bot_prs WHERE state = 'MERGED' AND merged_at IS NOT NULL").fetchall():
+                        "FROM bot_prs WHERE state = 'MERGED' AND merged_at IS NOT NULL" + only).fetchall():
         files = (json.loads(r["files"]) if r["files"] else None) or []   # stored as null when unknown
         for u in parse_pr(r["bot"], r["title"], r["body"], r["head_ref"] or "", files).updates:
             merged[(r["repo_id"], r["base_ref"], u.package.lower())].append(
@@ -47,12 +52,12 @@ def fixed_later(state_db: Path) -> pd.DataFrame:
 
     pairs = collections.defaultdict(list)
     for p in db.execute("SELECT repo_id, pr_number, ecosystem, package, ghsa_id "
-                        "FROM security_pairs WHERE counted").fetchall():
+                        "FROM security_pairs WHERE counted" + only).fetchall():
         pairs[(p["repo_id"], p["pr_number"])].append(p)
 
     closed = db.execute("SELECT b.repo_id, b.pr_number, b.created_at, b.base_ref FROM bot_prs b "
                         "JOIN pr_security s USING (repo_id, pr_number) "
-                        "WHERE b.state = 'CLOSED' AND s.is_security_pr").fetchall()
+                        "WHERE b.state = 'CLOSED' AND s.is_security_pr" + only.replace("repo_id", "b.repo_id")).fetchall()
     rows = []
     for r in closed:
         best = None

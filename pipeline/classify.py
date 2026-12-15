@@ -106,15 +106,16 @@ def activity_weeks(start=None, end_exclusive=None):
 
 
 def criterion5(prs):
-    """prs: iterable of (bot, ecosystem, state). A bot needs at least MIN_BOT_PRS merged PRs,
-    of any kind (open and closed-unmerged PRs do not count). Returns the label and, per bot,
+    """prs: iterable of (bot, ecosystem, state). A bot needs at least MIN_BOT_PRS merged PRs
+    that touch Python dependency files (ecosystem 'python' or 'mixed'); open, closed-unmerged
+    and non-Python PRs do not count. Returns the label and, per bot,
     {'merged': all merged PRs, 'merged_python': those touching Python dependency files}."""
     counts = {b: {"merged": 0, "merged_python": 0} for b in C.BOTS}
     for bot, eco, state in prs:
         if state == "MERGED":
             counts[bot]["merged"] += 1
             counts[bot]["merged_python"] += eco in ("python", "mixed")
-    ok = [b for b in C.BOTS if counts[b]["merged"] >= C.MIN_BOT_PRS]
+    ok = [b for b in C.BOTS if counts[b]["merged_python"] >= C.MIN_BOT_PRS]
     label = None if not ok else "both" if len(ok) == 2 else ok[0] + "_only"
     return label, counts
 

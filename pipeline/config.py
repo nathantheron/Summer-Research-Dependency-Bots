@@ -22,7 +22,8 @@ FIRST_MONTH, LAST_MONTH = "202401", "202611"
 # Criteria (the only ones applied):
 #   not a fork, not archived; >= 10 stars; created before 2024-01-01; last commit on the
 #   default branch on/after 2026-10-30 (one month before collection ends, 2026-11-30);
-#   GitHub primary language Python; >= 50 merged PRs from one bot, opened in the window;
+#   GitHub primary language Python; >= 50 merged PRs from one bot, opened in the window,
+#   that touch Python dependency files;
 #   median >= 1 normal (non-bot) commit per week; >= 100 commits on the default branch,
 #   all time; more than 2 human contributors.
 MIN_STARS = 10
@@ -46,7 +47,7 @@ BOT_COMMIT_EMAILS = (
     "66853113+pre-commit-ci[bot]@users.noreply.github.com",
 )
 MIN_TOTAL_COMMITS = 100                      # commits on the default branch, all time
-MIN_BOT_PRS = 50          # merged PRs (opened in the window, any kind) from one bot
+MIN_BOT_PRS = 50          # merged PRs from one bot, opened in the window, touching Python deps
 # "More than 2" human contributors: distinct commit authors on the default branch, authored
 # in the window, identities merged by email/name, bots removed (see contributors.py).
 MIN_HUMAN_CONTRIBUTORS = 3
@@ -65,6 +66,7 @@ WEEKS_PER_QUERY = 26      # weeks per GraphQL query (Stage 3, 2 counts each); ha
 PR_PAGE = 100
 FILES_BATCH = 20
 WORKERS = 4               # concurrent requests
+NETWORK_PATIENCE = 1800   # seconds to wait for a lost connection before giving up
 QUICK_CHUNK = 2500        # candidates per chunk in quick mode
 QUICK_ID_CHECK = 100
 STATS_ROUNDS = 8          # passes over repos that keep answering 202

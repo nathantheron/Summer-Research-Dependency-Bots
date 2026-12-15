@@ -81,6 +81,7 @@ class GitHub:
 
     def _send(self, method, url, resource, retries=6, **kw):
         limited = failures = 0
+        offline_since = None      # first failed connection of the current outage
         while True:
             left = self.blocked.get(resource, 0) - time.time()
             if left > 0:
@@ -90,8 +91,15 @@ class GitHub:
             try:
                 r = self.s.request(method, url, timeout=60, **kw)
             except (requests.ConnectionError, requests.Timeout):
+                # No connection (Wi-Fi dropped, laptop woke up, DNS down): keep waiting, up
+                # to NETWORK_PATIENCE seconds in all, instead of ending the run.
                 failures += 1
-                if failures > retries:
+                now_ = time.time()
+                if offline_since is None:
+                    offline_since = now_
+                    print("  network unreachable; waiting up to %d min for it to come back"
+                          % (C.NETWORK_PATIENCE // 60), flush=True)
+                if now_ - offline_since > C.NETWORK_PATIENCE:
                     raise
                 self.pause(min(2 ** failures, 60))
                 continue

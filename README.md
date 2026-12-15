@@ -14,7 +14,7 @@ These are the only criteria a repo in `final_repos.csv` has to meet (all in `pip
    ends, 2026-11-30)
 5. PRs opened between 2024-01-01 and 2026-11-30 (152 full weeks plus 2026-11-30)
 6. GitHub primary language: Python
-7. At least 50 merged PRs from one bot (Dependabot or Renovate), opened in the window, of any kind
+7. At least 50 merged PRs from one bot (Dependabot or Renovate), opened in the window, that touch Python dependency files (`requirements*.txt`, `pyproject.toml`, lock files, …)
 8. A median of at least 1 normal (non-bot) commit per week over the 152 weeks
 9. At least 100 commits on the default branch, all time
 10. More than 2 human contributors
@@ -28,7 +28,7 @@ One pipeline (`pipeline/`), then the analysis (`analysis/`):
 | Stage 1 | `stage1` | Every repo with a PR by `dependabot[bot]` / `renovate[bot]`, Jan 2024 – Nov 2026 | GH Archive on BigQuery |
 | Stage 2 | `stage2` | Not a fork, not archived, ≥ 10 stars, created before 2024-01-01, last commit on the default branch on/after 2026-10-30, primary language Python | GitHub GraphQL |
 | Stage 3 | `stage3` | Median ≥ 1 normal (non-bot) commit per week over the window (152 full weeks, 2024-01-01 – 2026-11-29), ≥ 100 commits on the default branch, > 2 human contributors (git log) | GitHub GraphQL + REST, git |
-| Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 50 **merged** PRs from one bot (any kind) → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
+| Stage 4 | `stage4` | Downloads the bot PRs (text, state, dates, changed files); keeps repos with ≥ 50 **merged** PRs from one bot that touch Python dependency files → `final_repos.csv`, `bot_prs.csv` | GitHub GraphQL + REST |
 | Stage 5 | `stage5` | Recall check: how many independently sampled bot repos Stage 1 found | GitHub search |
 | Stage 6 | `stage6` | Random sample of final repos for manual checking | – |
 | Security | `security` | Which bot PRs fix a known vulnerability → `security_pairs.csv` and the security columns of `bot_prs.csv` | GitHub Advisory Database (local snapshot of `github/advisory-database`) |
@@ -213,9 +213,9 @@ PRs…". The footer is undocumented, and so far it has only been checked on a sm
 - Language: GitHub's primary language must be Python. The earlier JS/TS repos and the rule that
   the language must be >= 90% of all bytes were dropped; `language_share` (Python bytes / all
   bytes) is still stored for reference.
-- Criterion 5: 50 merged PRs from one bot, of any kind. It was 10 PRs in any state that touched
-  JS/Python dependency files. PRs are still classified (`ecosystem`: js / python / mixed / other)
-  for analysis.
+- Criterion 5: 50 merged PRs from one bot that touch Python dependency files (`ecosystem`
+  python or mixed), so the selection matches what is analysed. Before that it was 50 merged
+  PRs of any kind, and before that 10 PRs in any state that touched JS/Python dependency files.
 - Activity counts normal (non-bot) commits; it counted all commits. Human contributors are new.
 - `quick`: a random sample of candidates, not a census. Names GitHub reports as missing are
   not retried by id (reused names are); a check of 100 of them reports what this loses.
