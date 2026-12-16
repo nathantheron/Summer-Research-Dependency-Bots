@@ -34,7 +34,7 @@ LAST_COMMIT_AFTER = "2026-10-30T00:00:00Z"   # newest commit on the default bran
 # START that end before END_EXCLUSIVE: 152 weeks, 2024-01-01 (a Monday) .. 2026-11-29. The
 # leftover day (2026-11-30) is not a week of its own. Normal = not authored by a bot: each
 # week's count minus the commits authored by BOT_COMMIT_EMAILS.
-MIN_MEDIAN_WEEKLY_COMMITS = 1
+MIN_MEDIAN_WEEKLY_COMMITS = 0
 # Commit author emails of bots (GitHub's noreply address of each bot account, plus older
 # addresses Dependabot and Renovate used). Squash-merged bot PRs keep the bot as author.
 BOT_COMMIT_EMAILS = (
@@ -47,7 +47,8 @@ BOT_COMMIT_EMAILS = (
     "66853113+pre-commit-ci[bot]@users.noreply.github.com",
 )
 MIN_TOTAL_COMMITS = 100                      # commits on the default branch, all time
-MIN_BOT_PRS = 50          # merged PRs from one bot, opened in the window, touching Python deps
+MIN_BOT_PRS = 30
+          # merged PRs from one bot, opened in the window, touching Python deps
 # "More than 2" human contributors: distinct commit authors on the default branch, authored
 # in the window, identities merged by email/name, bots removed (see contributors.py).
 MIN_HUMAN_CONTRIBUTORS = 3
